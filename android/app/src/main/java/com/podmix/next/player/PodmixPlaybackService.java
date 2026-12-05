@@ -1074,7 +1074,11 @@ public class PodmixPlaybackService extends MediaLibraryService {
         LibraryEntry direct = cachedEntriesByMediaId.get(mediaId);
         if (direct != null && direct.item.mediaId.startsWith("episode::")
             && Boolean.TRUE.equals(direct.item.mediaMetadata.isBrowsable)) return direct;
-        LibraryEntry raw = cachedEntriesByMediaId.get("episode::" + mediaId);
+        // Native playback resumption keeps a resume:: media ID while the
+        // browsable library stores the same episode under episode::.
+        String episodeId = plainEpisodeId(mediaId);
+        if (episodeId.isBlank()) return null;
+        LibraryEntry raw = cachedEntriesByMediaId.get("episode::" + episodeId);
         return raw != null && Boolean.TRUE.equals(raw.item.mediaMetadata.isBrowsable) ? raw : null;
     }
 
