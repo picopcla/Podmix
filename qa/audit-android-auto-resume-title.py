@@ -8,7 +8,8 @@ src = (root / "android/app/src/main/java/com/podmix/next/player/PodmixPlaybackSe
 def snippet(start, end):
     return src[src.index(start):src.index(end, src.index(start))].replace("@Nullable", "")
 logic = (
-    snippet("    static String plainEpisodeId(", "    private void saveNativeResume()")
+    snippet("    static String plainEpisodeId(", "    private String durableEpisodeId(")
+    + snippet("    static long chooseResumePosition(", "    private long getResumePosition(")
     + snippet("    private LibraryEntry episodeContainerFor(", "    private List<MediaItem> pagedItems")
     + snippet("    private TrackPresentation currentTrackPresentation()", "    private void refreshTrackPresentation()")
 )
@@ -18,6 +19,7 @@ with tempfile.TemporaryDirectory(prefix="podmix-resume-title-") as tmp:
     test = Path(tmp) / "Audit.java"
     test.write_text("""import java.util.*;
 class Audit {
+ static class C { static final long TIME_UNSET=-9223372036854775807L; }
  static final String RESUME_PREFIX="resume::", EPISODE_RESUME_PREFIX="episode-resume::", EPISODE_START_PREFIX="episode-start::";
  record MediaMetadata(Boolean isBrowsable){}
  record Clip(long startPositionMs){}
@@ -62,7 +64,13 @@ class Audit {
   q.expectTrack("resume::other-id",40000,null);
   q.cachedTracksByEpisodeId.clear();
   q.expectTrack("resume::audit-id",40000,null);
-  System.out.println("9 Android Auto resume title cases passed");
+  if (chooseResumePosition(4000000,200,false,568000,100,false)!=4000000) throw new AssertionError("car position lost");
+  if (chooseResumePosition(4000000,100,false,568000,200,false)!=568000) throw new AssertionError("backward seek lost");
+  if (chooseResumePosition(0,200,true,568000,100,false)!=C.TIME_UNSET) throw new AssertionError("completed car episode resurrected");
+  if (chooseResumePosition(4000000,100,false,0,200,true)!=C.TIME_UNSET) throw new AssertionError("completed phone episode resurrected");
+  if (chooseResumePosition(4000000,200,false,0,200,true)!=C.TIME_UNSET) throw new AssertionError("completion did not break tie");
+  if (chooseResumePosition(0,100,true,568000,200,false)!=568000) throw new AssertionError("new replay was erased");
+  System.out.println("9 Android Auto title and 6 resume cases passed");
  }
 }
 """)

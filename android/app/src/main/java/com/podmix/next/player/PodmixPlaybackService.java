@@ -101,6 +101,7 @@ public class PodmixPlaybackService extends MediaLibraryService {
     private String repeatedTrackEpisodeMediaId = "";
     private final Handler trackHandler = new Handler(Looper.getMainLooper());
     private String lastPublishedTrackId = "";
+    @Nullable private MediaMetadata lastPublishedTrackMetadata;
     private final Runnable trackPresentationUpdater = new Runnable() {
         @Override public void run() {
             enforceContinuousTrackRepeat();
@@ -271,7 +272,7 @@ public class PodmixPlaybackService extends MediaLibraryService {
     // the screen off, the WebView may not run, so no position was saved and
     // Android Auto only offered "start from the beginning". The service now
     // records the position itself, under the plain episode id.
-    private static final String NATIVE_RESUME_PREFS = "podmix-native-resume";
+    static final String NATIVE_RESUME_PREFS = "podmix-native-resume";
     private static final long NATIVE_RESUME_SAVE_MS = 10_000;
     private static final String LAST_PLAYED_KEY = "lastEpisodeId";
 
@@ -300,11 +301,24 @@ public class PodmixPlaybackService extends MediaLibraryService {
         return result;
     }
 
-    private void saveNativeResume() {
-        if (player == null) return;
-        MediaItem item = player.getCurrentMediaItem();
-        if (item == null || item.localConfiguration == null || isLiveRadioItem(item)) return;
+    private String durableEpisodeId(@Nullable MediaItem item) {
+        if (item == null || isLiveRadioItem(item)
+            || item.clippingConfiguration.startPositionMs > 0
+            || item.clippingConfiguration.endPositionMs != C.TIME_END_OF_SOURCE) return "";
         String episodeId = plainEpisodeId(item.mediaId);
+        if (episodeId.isEmpty()) return "";
+        Bundle extras = item.mediaMetadata.extras;
+        if (!episodeId.equals(item.mediaId)
+            || (extras != null && episodeId.equals(extras.getString(MainActivity.EXTRA_EPISODE_ID, "")))
+            || episodeContainerFor(item.mediaId, libraryEntries()) != null) return episodeId;
+        return "";
+    }
+
+    private void saveNativeResume() {
+        if (player == null || player.getPlaybackState() != Player.STATE_READY || player.getPlayerError() != null) return;
+        MediaItem item = player.getCurrentMediaItem();
+        if (item == null || item.localConfiguration == null) return;
+        String episodeId = durableEpisodeId(item);
         if (episodeId.isEmpty()) return;
         long positionMs = Math.max(0, player.getCurrentPosition());
         long durationMs = player.getDuration();
@@ -329,18 +343,7 @@ public class PodmixPlaybackService extends MediaLibraryService {
             entry.put("artworkUrl", item.mediaMetadata.artworkUri == null
                 ? "" : item.mediaMetadata.artworkUri.toString());
             all.put(episodeId, entry);
-            // Keep the 20 most recent entries.
-            while (all.length() > 20) {
-                String oldest = null; long oldestAt = Long.MAX_VALUE;
-                java.util.Iterator<String> keys = all.keys();
-                while (keys.hasNext()) {
-                    String key = keys.next();
-                    long at = all.getJSONObject(key).optLong("at", 0);
-                    if (at < oldestAt) { oldestAt = at; oldest = key; }
-                }
-                if (oldest == null) break;
-                all.remove(oldest);
-            }
+            pruneNativeResume(all, false, 20);
             prefs.edit()
                 .putString("items", all.toString())
                 .putString(LAST_PLAYED_KEY, episodeId)
@@ -352,19 +355,40 @@ public class PodmixPlaybackService extends MediaLibraryService {
     }
 
     private void clearNativeResume(@Nullable MediaItem item) {
-        if (item == null) return;
-        String episodeId = plainEpisodeId(item.mediaId);
+        String episodeId = durableEpisodeId(item);
         if (episodeId.isEmpty()) return;
         try {
             SharedPreferences prefs = getSharedPreferences(NATIVE_RESUME_PREFS, MODE_PRIVATE);
             JSONObject all = new JSONObject(prefs.getString("items", "{}"));
-            if (all.has(episodeId)) {
-                all.remove(episodeId);
-                prefs.edit().putString("items", all.toString()).apply();
-                cachedResumeItems = null;
-            }
-        } catch (Exception ignored) {
+            JSONObject old = all.optJSONObject(episodeId);
+            if (old != null && old.optBoolean("completed", false)) return;
+            // Keep completion as a dated record so an older WebView resume cannot resurrect it.
+            JSONObject ended = old == null ? new JSONObject() : old;
+            ended.put("episodeId", episodeId);
+            ended.put("positionMs", 0);
+            ended.put("at", System.currentTimeMillis());
+            ended.put("completed", true);
+            all.put(episodeId, ended);
+            pruneNativeResume(all, true, 1_000);
+            prefs.edit().putString("items", all.toString()).apply();
+            cachedResumeItems = null;
+        } catch (Exception error) {
+            Log.w("PodmixService", "Unable to keep native playback completion", error);
         }
+    }
+
+    private void pruneNativeResume(JSONObject all, boolean completed, int limit) {
+        List<String> candidates = new ArrayList<>();
+        java.util.Iterator<String> keys = all.keys();
+        while (keys.hasNext()) {
+            String id = keys.next();
+            JSONObject entry = all.optJSONObject(id);
+            if (entry != null && entry.optBoolean("completed", false) == completed) candidates.add(id);
+        }
+        if (candidates.size() <= limit) return;
+        candidates.sort((a, b) -> Long.compare(all.optJSONObject(b).optLong("at", 0),
+            all.optJSONObject(a).optLong("at", 0)));
+        for (int i = limit; i < candidates.size(); i++) all.remove(candidates.get(i));
     }
 
     @Nullable
@@ -531,7 +555,8 @@ public class PodmixPlaybackService extends MediaLibraryService {
                 String lastId = getSharedPreferences(NATIVE_RESUME_PREFS, MODE_PRIVATE)
                     .getString(LAST_PLAYED_KEY, "");
                 JSONObject entry = lastId.isEmpty() ? null : nativeResumeEntry(lastId);
-                if (entry != null && !entry.optString("url", "").isEmpty()) {
+                long resumeMs = lastId.isEmpty() ? C.TIME_UNSET : getResumePosition(lastId);
+                if (resumeMs > 0 && entry != null && !entry.optString("url", "").isEmpty()) {
                     String artworkUrl = entry.optString("artworkUrl", "");
                     MediaItem item = new MediaItem.Builder()
                         .setMediaId(entry.optString("id", RESUME_PREFIX + lastId))
@@ -546,7 +571,7 @@ public class PodmixPlaybackService extends MediaLibraryService {
                         .build();
                     completionCandidateEpisodeId = lastId;
                     return Futures.immediateFuture(new MediaItemsWithStartPosition(
-                        List.of(item), 0, Math.max(0, entry.optLong("positionMs", 0))));
+                        List.of(item), 0, resumeMs));
                 }
             } catch (Exception error) {
                 Log.w("PodmixService", "Playback resumption failed", error);
@@ -955,7 +980,7 @@ public class PodmixPlaybackService extends MediaLibraryService {
                 selected = episodeContainerFor(requested.mediaId, library);
             }
 
-            if ("radio".equals(selected.kind)) {
+            if (selected != null && "radio".equals(selected.kind)) {
                 completionCandidateEpisodeId = "";
                 return Futures.immediateFuture(
                     new MediaItemsWithStartPosition(List.of(selected.item), 0, C.TIME_UNSET)
@@ -1484,12 +1509,15 @@ public class PodmixPlaybackService extends MediaLibraryService {
         ) : track.favoriteId;
         if (track == null) {
             lastPublishedTrackId = "";
+            lastPublishedTrackMetadata = null;
             trackAwarePlayer.clearTrackPresentation();
             updateFavoriteLayout(favoriteId);
             return;
         }
-        if (!track.favoriteId.equals(lastPublishedTrackId)) {
+        if (!track.favoriteId.equals(lastPublishedTrackId)
+            || !track.item.mediaMetadata.equals(lastPublishedTrackMetadata)) {
             lastPublishedTrackId = track.favoriteId;
+            lastPublishedTrackMetadata = track.item.mediaMetadata;
             trackAwarePlayer.setTrackPresentation(track.item.mediaMetadata);
             Log.d("PodmixService", "Android Auto track: " + track.item.mediaMetadata.title);
         }
@@ -1960,7 +1988,7 @@ public class PodmixPlaybackService extends MediaLibraryService {
                 String artist = decodeHtmlEntities(obj.optString("artist", ""));
                 String url = obj.optString("url", "");
                 String artworkUrl = obj.optString("artworkUrl", "");
-                if (id.isEmpty() || url.isEmpty()) continue;
+                if (id.isEmpty() || url.isEmpty() || getResumePosition(episodeId) <= 0) continue;
                 items.add(new MediaItem.Builder()
                     .setMediaId(id)
                     .setUri(url)
@@ -1984,9 +2012,10 @@ public class PodmixPlaybackService extends MediaLibraryService {
             java.util.Iterator<String> keys = all.keys();
             while (keys.hasNext()) {
                 JSONObject entry = all.getJSONObject(keys.next());
+                if (entry.optBoolean("completed", false)) continue;
                 String id = entry.optString("id", "");
                 String url = entry.optString("url", "");
-                if (id.isEmpty() || url.isEmpty()) continue;
+                if (id.isEmpty() || url.isEmpty() || getResumePosition(entry.optString("episodeId", "")) <= 0) continue;
                 boolean known = false;
                 for (MediaItem existing : items) if (id.equals(existing.mediaId)) known = true;
                 if (known) continue;
@@ -2097,27 +2126,44 @@ public class PodmixPlaybackService extends MediaLibraryService {
         return items;
     }
 
-    private long getResumePosition(String episodeId) {
-        JSONObject nativeEntry = nativeResumeEntry(episodeId);
-        if (nativeEntry != null && nativeEntry.optLong("positionMs", 0) > 0) {
-            return nativeEntry.optLong("positionMs");
+    static long chooseResumePosition(long nativePosition, long nativeAt, boolean nativeCompleted,
+        long webPosition, long webAt, boolean webCompleted) {
+        if (nativeAt >= webAt && nativeAt >= 0) {
+            return nativeCompleted || (nativeAt == webAt && webCompleted) || nativePosition <= 0
+                ? C.TIME_UNSET : nativePosition;
         }
+        return !webCompleted && webPosition > 0 ? webPosition : C.TIME_UNSET;
+    }
+
+    private long getResumePosition(String episodeId) {
         episodeId = plainEpisodeId(episodeId);
+        if (episodeId.isEmpty()) return C.TIME_UNSET;
+        JSONObject nativeEntry = nativeResumeEntry(episodeId);
+        long webPosition = 0;
+        long webAt = -1;
+        boolean webCompleted = false;
         String raw = getSharedPreferences("podmix-resume", MODE_PRIVATE).getString("items", "[]");
         try {
             JSONArray array = new JSONArray(raw);
             for (int i = 0; i < array.length(); i++) {
                 JSONObject obj = array.getJSONObject(i);
-                String id = obj.optString("episodeId", "");
-                if (episodeId.equals(id)) {
-                    double positionSeconds = obj.optDouble("positionSeconds", 0.0);
-                    long positionMs = (long) (positionSeconds * 1000);
-                    return positionMs > 0 ? positionMs : C.TIME_UNSET;
+                if (episodeId.equals(obj.optString("episodeId", ""))) {
+                    webPosition = (long) (obj.optDouble("positionSeconds", 0.0) * 1000);
+                    webAt = obj.optLong("updatedAtMs", 0);
+                    webCompleted = obj.optBoolean("completed", false);
+                    break;
                 }
             }
         } catch (Exception ignored) {
         }
-        return C.TIME_UNSET;
+        return chooseResumePosition(
+            nativeEntry == null ? 0 : nativeEntry.optLong("positionMs", 0),
+            nativeEntry == null ? -1 : nativeEntry.optLong("at", 0),
+            nativeEntry != null && nativeEntry.optBoolean("completed", false),
+            webPosition,
+            webAt,
+            webCompleted
+        );
     }
 
 }

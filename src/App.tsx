@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, ChangeEvent } from 'react'
 import { App as CapacitorApp } from '@capacitor/app'
 import { Capacitor } from '@capacitor/core'
@@ -13,7 +13,8 @@ import { loadCatalog, loadOfflineEpisodes, loadSession, saveCatalog, saveOffline
 // YouTube play-mark while the adjacent label makes the destination explicit.
 const Youtube = SquarePlay
 import { podmixPlayer } from './nativePlayer'
-import type { BoseDevice, CastDevice, DownloadState, LibraryItem } from './nativePlayer'
+import type { BoseDevice, CastDevice, DownloadState, LibraryItem, NativeResumeRecord } from './nativePlayer'
+import { barePlaybackEpisodeId, canPersistResumeProgress, selectPlaybackResume, trackIndexAtPosition } from './playbackResume'
 import { checkForUpdate, currentVersion, downloadAndUpdate } from './updates'
 import type { UpdateManifest, UpdateProgress } from './updates'
 import { mergeCatalogSource, mergeEpisode, newEpisodesFromFeed } from './catalogMerge'
@@ -585,10 +586,10 @@ function App() {
     const favoriteItem = favoriteQueueEntryForState(state)
     if (favoriteItem) return favoriteItem.key
     const trackQueue = trackQueueRef.current
-    if (trackQueue && state.queueIndex >= 0 && state.queueIndex < trackQueue.mediaIds.length) {
+    if (trackQueue && trackQueue.mediaIds[state.queueIndex] === state.mediaId) {
       return trackQueue.mediaIds[state.queueIndex]
     }
-    return state.mediaId
+    return barePlaybackEpisodeId(state.mediaId)
   }
 
   const persistenceReady = useRef(false)
@@ -812,6 +813,24 @@ function App() {
   const [nativeFavoritesReady, setNativeFavoritesReady] = useState(!podmixPlayer.isNative)
   const [history, setHistory] = useState<HistoryItem[]>(loadPlaybackHistory)
   const historyRef = useRef(history)
+  const [nativeResumeRecords, setNativeResumeRecords] = useState<NativeResumeRecord[]>([])
+  useEffect(() => {
+    if (!podmixPlayer.isNative) return
+    let disposed = false
+    const refresh = () => {
+      void podmixPlayer.getPlaybackResume().then((items) => {
+        if (!disposed) setNativeResumeRecords(items)
+      }).catch(() => undefined)
+    }
+    refresh()
+    const listener = CapacitorApp.addListener('appStateChange', ({ isActive }) => {
+      if (isActive) refresh()
+    })
+    return () => {
+      disposed = true
+      void listener.then((handle) => handle.remove()).catch(() => undefined)
+    }
+  }, [])
   const [completedEpisodeIds, setCompletedEpisodeIds] = useState<string[]>(loadCompletedEpisodeIds)
   const completedEpisodeIdsRef = useRef(completedEpisodeIds)
   const [completedEpisodesReady, setCompletedEpisodesReady] = useState(false)
@@ -1765,36 +1784,35 @@ function App() {
     setCompletedEpisodeIds(next)
   }
 
-  function pushHistoryItem(item: HistoryItem) {
-    const next = [item, ...historyRef.current.filter((h) => h.id !== item.id)].slice(0, 1_000)
-    historyRef.current = next
-    setHistory(next)
-    setListeningSessions((sessions) => {
-      const updated = updateListeningSessions(sessions, item)
-      saveListeningSessions(updated)
-      return updated
-    })
-  }
-
   // L'historique court peut être purgé lorsqu'un flux RSS est réactualisé ou
   // lorsqu'un épisode se termine. Les sessions d'écoute, elles, gardent le
   // dernier point durablement. Tous les boutons de reprise doivent consulter
   // les deux : c'est particulièrement important pour les émissions, qui ne
   // disposent pas de tracklist pour reconstruire leur position.
-  function savedResumeForEpisode(episode: Episode) {
-    const historyItem = historyRef.current.find((item) => item.id === episode.id)
-    const sessionItem = listeningSessions
-      .filter((item) => item.id === episode.id)
-      .sort((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt))[0]
-    const historyAt = historyItem ? Date.parse(historyItem.playedAt) : 0
-    const sessionAt = sessionItem ? Date.parse(sessionItem.updatedAt) : 0
-    const latest = sessionAt >= historyAt ? sessionItem : historyItem
-    const position = Math.max(0, latest?.position ?? 0)
-    const duration = Math.max(parseDuration(episode.duration), latest?.duration ?? 0)
-    return {
-      position: duration > 0 && position / duration >= 0.98 ? 0 : position,
-      duration,
+  const resumeHistoryById = useMemo(() => new Map(history.map((item) => [item.id, item])), [history])
+  const resumeSessionsById = useMemo(() => {
+    const latest = new Map<string, ListeningSession>()
+    for (const item of listeningSessions) {
+      const current = latest.get(item.id)
+      if (!current || Date.parse(item.updatedAt) > Date.parse(current.updatedAt)) latest.set(item.id, item)
     }
+    return latest
+  }, [listeningSessions])
+  const nativeResumeById = useMemo(() => new Map(nativeResumeRecords.map((item) => [item.episodeId, item])), [nativeResumeRecords])
+  function savedResumeForEpisode(episode: Pick<Episode, 'id' | 'duration'>, includeNative = true) {
+    const historyItem = resumeHistoryById.get(episode.id)
+    const sessionItem = resumeSessionsById.get(episode.id)
+    const nativeItem = includeNative ? nativeResumeById.get(episode.id) : undefined
+    return selectPlaybackResume([
+      historyItem && { ...historyItem, at: Date.parse(historyItem.playedAt) },
+      sessionItem && { ...sessionItem, at: Date.parse(sessionItem.updatedAt) },
+      nativeItem && {
+        position: nativeItem.positionMs / 1000,
+        duration: (nativeItem.durationMs ?? 0) / 1000,
+        at: nativeItem.at,
+        completed: nativeItem.completed,
+      },
+    ], parseDuration(episode.duration))
   }
   useEffect(() => { nowPlayingRef.current = nowPlaying }, [nowPlaying])
   useEffect(() => { safeSetItem('podmix-bose-ip', boseIp) }, [boseIp])
@@ -1958,12 +1976,12 @@ function App() {
   }, [catalog])
   useEffect(() => {
     if (!podmixPlayer.isNative) return
-    const resumeItems: Array<{ id: string; episodeId: string; title: string; artist: string; url: string; artworkUrl: string; positionSeconds: number; durationSeconds: number }> = catalog
+    const resumeItems: Array<{ id: string; episodeId: string; title: string; artist: string; url: string; artworkUrl: string; positionSeconds: number; durationSeconds: number; updatedAtMs: number; completed?: boolean }> = catalog
       .filter((source) => ['podcast', 'show', 'dj'].includes(source.kind))
-      .flatMap((source) => source.episodes.map((episode) => ({ source, episode, resume: savedResumeForEpisode(episode) })))
-      .filter(({ resume }) => resume.position > 1)
-      .sort((left, right) => right.resume.position - left.resume.position)
-      .slice(0, 10)
+      .flatMap((source) => source.episodes.map((episode) => ({ source, episode, resume: savedResumeForEpisode(episode, false) })))
+      .filter(({ resume }) => resume.position > 1 || resume.completed)
+      .sort((left, right) => right.resume.at - left.resume.at)
+      .slice(0, 30)
       .map(({ source, episode, resume }) => {
         return {
           id: `resume::${episode.id}`,
@@ -1974,6 +1992,8 @@ function App() {
           artworkUrl: episode.artworkUrl || source.artworkUrl,
           positionSeconds: resume.position,
           durationSeconds: resume.duration,
+          updatedAtMs: resume.at,
+          completed: resume.completed,
         }
       })
     // Android Auto and the phone share the native completion store. Sending
@@ -2003,25 +2023,26 @@ function App() {
         setIsPlaying(playbackIntentActive(state))
       }
       if (state.mediaId && state.title) {
-        const trackQueue = trackQueueRef.current
+        const episodeId = barePlaybackEpisodeId(state.mediaId)
+        const trackQueue = restoreTrackQueueForMediaId(state.mediaId)?.queue
         const favoriteItem = favoriteQueueEntryForState(state)
         const activeTrack = trackQueue && state.queueIndex >= 0 && state.queueIndex < trackQueue.mediaIds.length ? trackQueue.tracks[state.queueIndex] : undefined
         const queued = catalogRef.current
           .flatMap((source) => source.episodes.map((episode) => ({ ...episode, artist: source.title })))
-          .find((episode) => episode.id === state.mediaId)
+          .find((episode) => episode.id === episodeId)
         const radio = catalogRef.current.find((source) => source.kind === 'radio' && source.id === state.mediaId)
         setNowPlaying((current) => {
           // Never combine the identity from one native event with another
           // radio's current URL. Resolve the source by its stable media ID.
           if (!favoriteItem && !activeTrack && !queued && !radio && current?.id !== state.mediaId) return current
           const next = {
-          id: favoriteItem?.episode.id ?? (activeTrack ? trackQueue!.episodeId : state.mediaId),
+          id: favoriteItem?.episode.id ?? (activeTrack ? trackQueue!.episodeId : episodeId),
           title: favoriteItem?.track.title ?? activeTrack?.title ?? radio?.title ?? state.title,
           artist: favoriteItem?.track.artist ?? activeTrack?.artist ?? (radio ? 'Radio en direct' : state.artist),
           url: favoriteItem
             ? preferredEpisodePlaybackUrl(favoriteItem.episode.id, favoriteItem.episode.audioUrl)
             : trackQueue?.audioUrl ?? queued?.audioUrl ?? radio?.streamUrl ?? (current?.id === state.mediaId ? current.url : ''),
-          scope: favoriteItem ? 'favorite' : activeTrack ? (episodePlaybackRef.current ? 'episode' : 'track') : radio ? 'radio' : current?.scope ?? 'episode',
+          scope: favoriteItem ? 'favorite' : activeTrack ? (episodePlaybackRef.current ? 'episode' : 'track') : radio ? 'radio' : (current?.id === episodeId ? current.scope : undefined) ?? 'episode',
           artworkUrl: favoriteItem
             ? trackArtwork(favoriteItem.track, favoriteItem.episode, favoriteItem.source)
             : activeTrack
@@ -2052,7 +2073,26 @@ function App() {
       // du mini-lecteur par un titre de l'épisode.
       if (favoriteQueueRef.current?.some((entry) => entry.key === state.mediaId)) return
       const restored = restoreTrackQueueForMediaId(state.mediaId)
-      if (!restored) return
+      if (!restored) {
+        const bareId = barePlaybackEpisodeId(state.mediaId)
+        const source = catalogRef.current.find((entry) => entry.episodes.some((ep) => ep.id === bareId))
+        const episode = source?.episodes.find((entry) => entry.id === bareId)
+        if (!source || !episode || isBoseOutputActive()) return
+        setActiveMediaId(episode.id)
+        setGlobalPosition(Math.max(0, state.positionSeconds))
+        setGlobalDuration(Math.max(0, state.durationSeconds))
+        setGlobalPlaying(playbackIntentActive(state))
+        const next: NowPlayingItem = {
+          id: episode.id,
+          title: state.title || episode.title,
+          artist: state.artist || source.title,
+          url: preferredEpisodePlaybackUrl(episode.id, episode.audioUrl),
+          artworkUrl: episode.artworkUrl || source.artworkUrl,
+          scope: 'episode',
+        }
+        setNowPlaying((current) => sameNowPlaying(current, next) ? current : next)
+        return
+      }
       const activeTrack = restored.queue.tracks[restored.trackIndex]
       setActiveMediaId(state.mediaId)
       // While a Bose is the output the local player is paused on purpose:
@@ -3097,8 +3137,8 @@ function App() {
   function persistPlaybackState(
     state: Awaited<ReturnType<typeof podmixPlayer.getState>>,
     force = false,
+    current = nowPlayingRef.current,
   ) {
-    const current = nowPlayingRef.current
     if (!current || !state.mediaId) return
     // A station has no durable playback position. Persisting its elapsed
     // counter lets a later phone/Android Auto session revive stale buffered
@@ -3106,7 +3146,9 @@ function App() {
     if (current.scope === 'radio') return
     const trackQueue = trackQueueRef.current
     const favoriteItem = favoriteQueueEntryForState(state)
-    const activeTrack = trackQueue && state.queueIndex >= 0 && state.queueIndex < trackQueue.mediaIds.length ? trackQueue.tracks[state.queueIndex] : undefined
+    const trackIndex = trackQueue?.mediaIds.indexOf(state.mediaId) ?? -1
+    const activeTrack = trackIndex >= 0 ? trackQueue?.tracks[trackIndex] : undefined
+    if (!favoriteItem && !activeTrack && barePlaybackEpisodeId(state.mediaId) !== current.id) return
     const historyItem = favoriteItem
       ? {
           id: favoriteItem.episode.id,
@@ -3127,7 +3169,8 @@ function App() {
           // an intro and could mark untouched episodes as partly played.
           position: Math.max(0, state.absolutePositionSeconds ?? (activeTrack.time + state.positionSeconds)),
         }
-      : { ...current, position: state.positionSeconds }
+      : { ...current, position: Math.max(0, state.absolutePositionSeconds ?? state.positionSeconds) }
+    if (!canPersistResumeProgress(historyItem.position, state.playbackState, state.playbackConfirmed, state.error)) return
     const persistenceNow = Date.now()
     const previousPersistence = lastPersistedPlaybackRef.current
     if (!force
@@ -3145,7 +3188,7 @@ function App() {
       .flatMap((source) => source.episodes)
       .find((episode) => episode.id === historyItem.id)?.duration
     const previousDuration = historyRef.current.find((item) => item.id === historyItem.id)?.duration ?? 0
-    const mediaDuration = trackQueue || favoriteItem ? 0 : state.durationSeconds
+    const mediaDuration = activeTrack || favoriteItem ? 0 : state.durationSeconds
     const historyDuration = Math.max(previousDuration, parseDuration(catalogDuration ?? ''), mediaDuration)
     // La reprise ne contient que les écoutes inachevées. L'historique détaillé
     // reste disponible séparément, mais un épisode, podcast ou DJ set terminé
@@ -3153,14 +3196,14 @@ function App() {
     // À la fin réelle renvoyée par Media3, le flux est terminé même lorsqu'un
     // RSS annonce une durée imprécise. Sans ce signal explicite, Android Auto
     // pouvait conserver les dernières secondes comme une reprise.
-    const playbackEnded = state.playbackState === 4
-    if (playbackEnded || (historyDuration > 0 && historyItem.position / historyDuration >= 0.98)) {
+    const playbackEnded = state.playbackState === 4 && !favoriteItem && (!activeTrack || state.queueIndex >= state.queueSize - 1)
+    if (playbackEnded || (!favoriteItem && historyDuration > 0 && historyItem.position / historyDuration >= 0.98)) {
       markEpisodeCompleted(historyItem.id)
       const next = historyRef.current.filter((item) => item.id !== historyItem.id)
       historyRef.current = next
       savePlaybackHistory(next)
       setHistory(next)
-      const completedItem = { ...historyItem, position: historyDuration, duration: historyDuration, playedAt: new Date().toISOString() }
+      const completedItem = { ...historyItem, completed: true, position: historyDuration, duration: historyDuration, playedAt: new Date().toISOString() }
       setListeningSessions((sessions) => {
         const updated = updateListeningSessions(sessions, completedItem)
         saveListeningSessions(updated)
@@ -3169,7 +3212,7 @@ function App() {
       return
     }
     const next = [
-      { ...historyItem, ...(historyDuration > 0 ? { duration: historyDuration } : {}), playedAt: new Date().toISOString() },
+      { ...historyItem, completed: false, ...(historyDuration > 0 ? { duration: historyDuration } : {}), playedAt: new Date().toISOString() },
       ...historyRef.current.filter((item) => item.id !== historyItem.id),
     ].slice(0, 1_000)
     historyRef.current = next
@@ -3375,9 +3418,7 @@ function App() {
       else if (activeOutputRef.current.kind === 'cast') {
         await sendPreparedItemToCast(item, playbackPosition)
       }
-      if (scope !== 'radio') {
-        pushHistoryItem({ id, title, artist, url: playbackUrl, position: playbackPosition, duration: state.durationSeconds || undefined, playedAt: new Date().toISOString() })
-      }
+
     } catch (error) {
       setDownloadMessage(error instanceof Error ? `Lecture impossible : ${error.message}` : 'Lecture impossible')
     }
@@ -3482,7 +3523,7 @@ function App() {
       } else if (activeOutputRef.current.kind === 'cast') {
         await sendPreparedItemToCast(item, playbackPosition)
       }
-      pushHistoryItem({ id: episode.id, title: episode.title, artist: source.title, url: episode.audioUrl, position: playbackPosition, duration: Math.max(parseDuration(episode.duration), state.durationSeconds) || undefined, playedAt: new Date().toISOString() })
+
     } catch (error) {
       setDownloadMessage(error instanceof Error ? `Lecture impossible : ${error.message}` : 'Lecture impossible')
     }
@@ -3570,14 +3611,18 @@ function App() {
           }], 0, autoplayOnCurrentOutput(), trackStartTime + playbackPosition)
         : await podmixPlayer.setQueue(queue, trackIndex, autoplayOnCurrentOutput(), playbackPosition)
       if (!isCurrentPlaybackRequest(requestId)) return
-      setNowPlaying({
+      const item: NowPlayingItem = {
         id: episode.id,
         title: episodeMode ? episode.title : selectedTrack.title,
         artist: episodeMode ? source.title : selectedTrack.artist,
         url: playbackUrl,
         scope: episodeMode ? 'episode' : 'track',
         artworkUrl: trackArtwork(selectedTrack, episode, source),
-      })
+      }
+      setNowPlaying(item)
+      // HTMLAudio.play() has resolved for this very media load. Save even a
+      // short confirmed track before a pause or the next 1-second poll.
+      if (state.playbackConfirmed) persistPlaybackState(state, true, item)
       setActiveMediaId(resolveActiveMediaId(state))
       setGlobalPlaying(playbackIntentActive(state))
       setGlobalPosition(Math.max(0, state.positionSeconds))
@@ -3605,15 +3650,7 @@ function App() {
           artworkUrl: trackArtwork(selectedTrack, episode, source),
         }, trackStartTime + playbackPosition, trackStartTime, tracklist[trackIndex + 1]?.time)
       }
-      pushHistoryItem({
-        id: episode.id,
-        title: episode.title,
-        artist: source.title,
-        url: playbackUrl,
-        position: Math.max(0, state.absolutePositionSeconds ?? (trackStartTime + state.positionSeconds)),
-        duration: parseDuration(episode.duration) || undefined,
-        playedAt: new Date().toISOString(),
-      })
+
     } catch (error) {
       trackQueueRef.current = undefined
       setDownloadMessage(error instanceof Error ? `Lecture du titre impossible : ${error.message}` : 'Lecture du titre impossible')
@@ -3930,7 +3967,7 @@ function App() {
         await playFromSource(sourceEntry.source, sourceEntry.entry.id)
         return
       }
-      const resumePosition = historyRef.current.find((item) => item.id === episode.id)?.position ?? 0
+      const resumePosition = savedResumeForEpisode({ id: episode.id, duration: "" }).position
       await playEpisode(
         episode.id,
         episode.title,
@@ -4862,15 +4899,17 @@ function App() {
     const historyItem = duplicateEpisodeId
       ? history.find((item) => item.id === episode.id && (item.url === episode.audioUrl || item.title === episode.title))
       : playbackHistoryById.get(episode.id)
-    const position = currentQueue
-      ? Math.max(historyItem?.position ?? 0, liveQueuePosition)
-      : isCurrentEpisode ? globalPosition : historyItem?.position ?? 0
+    const resume = savedResumeForEpisode(episode)
+    const position = currentTrackIndex >= 0
+      ? liveQueuePosition
+      : isCurrentEpisode ? globalPosition : duplicateEpisodeId ? historyItem?.position ?? 0 : resume.position
     // A queued track reports its own duration (for example 3:48), not the
     // episode duration. Keep the RSS/history duration so episode progress can
     // still be calculated while navigating between tracks.
     const knownEpisodeDuration = Math.max(
       parseDuration(episode.duration),
       historyItem?.duration ?? 0,
+      resume.duration,
     )
     const liveEpisodeDuration = currentQueue
       ? knownEpisodeDuration
@@ -4878,26 +4917,26 @@ function App() {
     const status = episodePlaybackStatus(episode, position, liveEpisodeDuration)
     return status
   }
-  const resumeEpisodes = history.flatMap((item) => {
-    const source = catalog.find((candidate) => candidate.episodes.some((episode) => episode.id === item.id))
-    const episode = source?.episodes.find((candidate) => candidate.id === item.id)
-    if (!source || !episode || !['podcast', 'show', 'dj'].includes(source.kind)) return []
-    const isCurrentWholeEpisode = nowPlaying?.id === item.id && nowPlaying.scope === 'episode'
-    const position = isCurrentWholeEpisode ? Math.max(item.position, globalPosition) : item.position
-    const episodeDuration = Math.max(parseDuration(episode.duration), item.duration ?? 0)
-    if (episodeDuration > 0 && position / episodeDuration >= 0.98) return []
-    return [{
-      item: {
-        ...item,
-        title: episode.title,
-        artist: source.title,
-        url: episode.audioUrl,
-        position,
-      },
-      source,
-      episode,
-    }]
-  }).slice(0, 5)
+  const resumeEpisodes = catalog.flatMap((source) => {
+    if (!['podcast', 'show', 'dj'].includes(source.kind)) return []
+    return source.episodes.flatMap((episode) => {
+      const resume = savedResumeForEpisode(episode)
+      if (resume.position <= 1) return []
+      return [{
+        item: {
+          id: episode.id,
+          title: episode.title,
+          artist: source.title,
+          url: episode.audioUrl,
+          position: resume.position,
+          duration: resume.duration,
+          playedAt: new Date(resume.at).toISOString(),
+        },
+        source,
+        episode,
+      }]
+    })
+  }).sort((left, right) => Date.parse(right.item.playedAt) - Date.parse(left.item.playedAt)).slice(0, 5)
 
   function openResumeEpisode(source: CatalogSource, episode: Episode) {
     setSelectedSourceId(source.id)
@@ -5315,21 +5354,15 @@ function App() {
                   {(selectedEpisode.tracks ?? []).map((track, index, tracklist) => {
                     const mediaId = favoriteTrackKey(selectedEpisode.id, track, index)
                     const isTrackQueue = tracklist.some((item, itemIndex) => activeMediaId === favoriteTrackKey(selectedEpisode.id, item, itemIndex))
-                    const activeEpisodeTrackIndex = tracklist.reduce(
-                      (activeIndex, item, itemIndex) => globalPosition >= item.time ? itemIndex : activeIndex,
-                      0,
-                    )
+                    const activeEpisodeTrackIndex = trackIndexAtPosition(tracklist, globalPosition)
                     const active = (
                       activeMediaId === mediaId
                       || (!isTrackQueue && nowPlaying?.id === selectedEpisode.id && index === activeEpisodeTrackIndex)
                     )
                     const playing = globalPlaying && active
                     const favorite = favoriteTrackIds.includes(mediaId)
-                    const savedPosition = historyRef.current.find((item) => item.id === selectedEpisode.id)?.position ?? 0
-                    const resumeTrackIndex = tracklist.reduce(
-                      (resumeIndex, item, itemIndex) => savedPosition >= item.time ? itemIndex : resumeIndex,
-                      0,
-                    )
+                    const savedPosition = selectedEpisodeResumePosition
+                    const resumeTrackIndex = trackIndexAtPosition(tracklist, savedPosition)
                     const isResume = !active && savedPosition > 1 && index === resumeTrackIndex
                     return <div key={track.id} className={`episode-track-row ${active ? 'playing' : ''} ${isResume ? 'resume' : ''}`}>
                       <button className={`episode-track ${active ? 'playing' : ''}`} onClick={() => playTrackFromSource(selectedSource, selectedEpisode, index)}><span className="track-time"><time>{formatTime(track.time)}</time></span><strong><span>{decodeCredit(track.title)}</span><small>{decodeCredit(track.artist)}</small></strong>{playing ? <Pause size={14} fill="currentColor" /> : <Play size={14} />}</button>

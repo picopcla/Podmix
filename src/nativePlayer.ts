@@ -1,10 +1,13 @@
 import { createPlayerStateOrder } from './playerStateOrder'
+import { webPlaybackState } from './playbackResume'
 import { Capacitor, registerPlugin } from '@capacitor/core'
 import type { PluginListenerHandle } from '@capacitor/core'
 import { decodeCredits } from './credits'
 import { safeSetItem } from './safeStorage'
 import { awaitCastState } from './castState'
 import { decodeTextEntities } from './text'
+
+export type NativeResumeRecord = { episodeId: string; positionMs: number; durationMs?: number; at: number; completed?: boolean }
 
 export type PlayerState = {
   stateSequence?: number
@@ -25,6 +28,7 @@ export type PlayerState = {
   bufferedPositionSeconds?: number
   playbackSuppressionReason?: number
   positionOffsetSeconds?: number
+  playbackConfirmed?: boolean
 }
 
 export type LoadOptions = {
@@ -156,7 +160,8 @@ type PodmixPlayerPlugin = {
   appendLibraryChunk(options: { syncId: string; items: LibraryItem[] }): Promise<{ count: number }>
   commitLibrarySync(options: { syncId: string; expectedCount: number }): Promise<LibrarySyncResult>
   syncFavorites(options: { ids: string[] }): Promise<{ count: number }>
-  syncResume(options: { items: Array<{ id: string; episodeId: string; title: string; artist: string; url: string; artworkUrl: string; positionSeconds: number; durationSeconds: number }>; completedEpisodeIds?: string[] }): Promise<{ count: number }>
+  syncResume(options: { items: Array<{ id: string; episodeId: string; title: string; artist: string; url: string; artworkUrl: string; positionSeconds: number; durationSeconds: number; updatedAtMs: number; completed?: boolean }>; completedEpisodeIds?: string[] }): Promise<{ count: number }>
+  getPlaybackResume(): Promise<{ items: NativeResumeRecord[] }>
   getCompletedEpisodeIds(): Promise<{ ids: string[] }>
   getFavorites(): Promise<{ ids: string[]; initialized: boolean }>
   syncSubscriptions(options: { items: Array<{ id: string; title: string; feedUrl: string }> }): Promise<{ count: number }>
@@ -211,6 +216,14 @@ let webQueue: Array<LoadOptions & { id: string }> = []
 let webQueueIndex = 0
 let webRepeatMode = 0
 let webAdvancing = false
+let webLoadGeneration = 0
+let webConfirmedGeneration = -1
+
+async function startWebPlayback() {
+  const generation = webLoadGeneration
+  await webAudio.play()
+  if (generation === webLoadGeneration) webConfirmedGeneration = generation
+}
 
 function webItemStart(item?: LoadOptions) {
   return Math.max(0, item?.startPositionSeconds ?? 0)
@@ -221,10 +234,11 @@ async function loadWebQueueItem(item: LoadOptions & { id: string }, autoplay: bo
   webAudio.src = safeItem.url
   webTitle = safeItem.title ?? 'Podmix'
   webArtist = safeItem.artist ?? ''
+  webLoadGeneration++
   webAudio.load()
   const start = webItemStart(item)
   if (start > 0) webAudio.currentTime = start
-  if (autoplay) await webAudio.play()
+  if (autoplay) await startWebPlayback()
 }
 
 webAudio.addEventListener('timeupdate', () => {
@@ -283,19 +297,23 @@ function webState(): PlayerState {
   const duration = end && end > start
     ? end - start
     : Number.isFinite(webAudio.duration) ? Math.max(0, webAudio.duration - start) : 0
+  const currentTime = Math.max(0, webAudio.currentTime || 0)
+  const ended = webAudio.ended
   return {
-    playing: !webAudio.paused,
-    positionSeconds: Math.max(0, (webAudio.currentTime || 0) - start),
+    playing: !webAudio.paused && !ended,
+    positionSeconds: Math.max(0, currentTime - start),
+    absolutePositionSeconds: currentTime,
     durationSeconds: duration,
-    playbackState: webAudio.readyState,
+    playbackState: webPlaybackState(webAudio.seeking ? 0 : webAudio.readyState, ended, Boolean(webAudio.currentSrc || webAudio.getAttribute('src')), Boolean(webAudio.error)),
+    playbackConfirmed: webConfirmedGeneration === webLoadGeneration,
     title: webTitle,
     artist: webArtist,
     queueIndex: webQueueIndex,
     queueSize: webQueue.length,
     hasNext: webQueueIndex < webQueue.length - 1,
     hasPrevious: webQueueIndex > 0,
-  mediaId: webQueue[webQueueIndex]?.id ?? '',
-  error: '',
+    mediaId: webQueue[webQueueIndex]?.id ?? '',
+    error: webAudio.error?.message ?? '',
   }
 }
 
@@ -309,8 +327,9 @@ export const podmixPlayer = {
     webAudio.src = safeOptions.url
     webTitle = safeOptions.title ?? 'Podmix'
     webArtist = safeOptions.artist ?? ''
+    webLoadGeneration++
     webAudio.load()
-    if (options.autoplay) await webAudio.play()
+    if (options.autoplay) await startWebPlayback()
     return webState()
   },
   async play() {
@@ -322,7 +341,7 @@ export const podmixPlayer = {
     if (item?.live && webAudio.paused) {
       await loadWebQueueItem(item, false)
     }
-    await webAudio.play()
+    await startWebPlayback()
     return webState()
   },
   async pause() {
@@ -403,12 +422,16 @@ export const podmixPlayer = {
     if (!Capacitor.isNativePlatform()) return { count: ids.length }
     return NativePlayer.syncFavorites({ ids })
   },
-  async syncResume(items: Array<{ id: string; episodeId: string; title: string; artist: string; url: string; artworkUrl: string; positionSeconds: number; durationSeconds: number }>, completedEpisodeIds: string[] = []) {
+  async syncResume(items: Array<{ id: string; episodeId: string; title: string; artist: string; url: string; artworkUrl: string; positionSeconds: number; durationSeconds: number; updatedAtMs: number; completed?: boolean }>, completedEpisodeIds: string[] = []) {
     if (!Capacitor.isNativePlatform()) return { count: items.length }
     return NativePlayer.syncResume({
       items: items.map((item) => ({ ...item, title: decodeTextEntities(item.title), artist: decodeTextEntities(item.artist) })),
       completedEpisodeIds,
     })
+  },
+  async getPlaybackResume() {
+    if (!Capacitor.isNativePlatform()) return [] as NativeResumeRecord[]
+    return (await NativePlayer.getPlaybackResume()).items
   },
   async getCompletedEpisodeIds() {
     if (!Capacitor.isNativePlatform()) return [] as string[]
@@ -447,7 +470,7 @@ export const podmixPlayer = {
     if (!item.startPositionSeconds && startPositionSeconds > 0) {
       webAudio.currentTime = startPositionSeconds
     }
-    if (autoplay) await webAudio.play()
+    if (autoplay) await startWebPlayback()
     return webState()
   },
   async next() {

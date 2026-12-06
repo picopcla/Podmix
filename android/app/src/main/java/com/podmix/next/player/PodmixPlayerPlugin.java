@@ -34,6 +34,7 @@ import androidx.annotation.NonNull;
 import androidx.annotation.OptIn;
 import androidx.core.content.ContextCompat;
 import androidx.core.app.ActivityCompat;
+import androidx.media3.common.C;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.MediaMetadata;
 import androidx.media3.common.PlaybackException;
@@ -1000,6 +1001,33 @@ public class PodmixPlayerPlugin extends Plugin implements Player.Listener {
         PodmixPlaybackService.invalidateResumeCache();
         JSObject result = new JSObject();
         result.put("count", items.length());
+        call.resolve(result);
+    }
+
+    @PluginMethod
+    public void getPlaybackResume(PluginCall call) {
+        JSArray items = new JSArray();
+        try {
+            JSONObject all = new JSONObject(getContext()
+                .getSharedPreferences(PodmixPlaybackService.NATIVE_RESUME_PREFS, Context.MODE_PRIVATE)
+                .getString("items", "{}"));
+            java.util.Iterator<String> keys = all.keys();
+            while (keys.hasNext()) {
+                String id = keys.next();
+                JSONObject entry = all.optJSONObject(id);
+                if (entry == null) continue;
+                JSObject progress = new JSObject();
+                progress.put("episodeId", id);
+                progress.put("positionMs", entry.optLong("positionMs", 0));
+                progress.put("durationMs", entry.optLong("durationMs", 0));
+                progress.put("at", entry.optLong("at", 0));
+                progress.put("completed", entry.optBoolean("completed", false));
+                items.put(progress);
+            }
+        } catch (Exception ignored) {
+        }
+        JSObject result = new JSObject();
+        result.put("items", items);
         call.resolve(result);
     }
 
@@ -2905,8 +2933,11 @@ public class PodmixPlayerPlugin extends Plugin implements Player.Listener {
         result.put("mediaId", currentItem == null ? "" : currentItem.mediaId);
         PodmixPlaybackService.TrackState trackState = currentItem == null ? null
             : PodmixPlaybackService.currentTrackState(currentItem.mediaId, absolutePositionMs, absoluteDurationMs);
-        if (trackState != null && currentItem.mediaMetadata.extras != null
-            && currentItem.mediaMetadata.extras.getBoolean("podmixContinuousEpisode", false)) {
+        // A car-started/resumed full episode may not carry the WebView's
+        // continuous flag. When the current id resolves to an episode, expose
+        // the same virtual track for the phone and Android Auto.
+        if (trackState != null && currentItem.clippingConfiguration.startPositionMs == 0
+            && currentItem.clippingConfiguration.endPositionMs == C.TIME_END_OF_SOURCE) {
             result.put("queueIndex", trackState.index);
             result.put("queueSize", trackState.count);
             result.put("hasNext", trackState.index < trackState.count - 1);

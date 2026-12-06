@@ -13,6 +13,7 @@ export type PlaybackHistoryItem = {
   url: string
   position: number
   duration?: number
+  completed?: boolean
   playedAt: string
 }
 
@@ -38,6 +39,7 @@ export function normalizeHistoryItem(value: unknown): PlaybackHistoryItem | unde
     url: item.url,
     position: finiteNumber(item.position),
     ...(duration > 0 ? { duration } : {}),
+    ...(typeof item.completed === "boolean" ? { completed: item.completed } : {}),
     playedAt: validDate(item.playedAt),
   }
 }
