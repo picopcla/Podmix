@@ -7,10 +7,43 @@ import static org.junit.Assert.assertTrue;
 
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.HashMap;
+import java.util.Map;
 
 import org.junit.Test;
 
 public class ApiAuthTest {
+    /**
+     * The JDK deliberately refuses to hand an Authorization request property
+     * back through getRequestProperty, so capture what apply() sets instead
+     * of reading it off a real connection.
+     */
+    private static final class CapturingConnection extends HttpURLConnection {
+        final Map<String, String> properties = new HashMap<>();
+
+        CapturingConnection() throws Exception {
+            super(new URL("https://example.com/v1/jobs"));
+        }
+
+        @Override
+        public void setRequestProperty(String key, String value) {
+            properties.put(key, value);
+        }
+
+        @Override
+        public void disconnect() {
+        }
+
+        @Override
+        public boolean usingProxy() {
+            return false;
+        }
+
+        @Override
+        public void connect() {
+        }
+    }
+
     @Test
     public void sendsABearerHeaderOnlyWhenATokenIsPresent() throws Exception {
         assertEquals("Bearer abc", ApiAuth.bearerHeader("abc"));
@@ -19,16 +52,13 @@ public class ApiAuthTest {
         assertNull(ApiAuth.bearerHeader(""));
         assertNull(ApiAuth.bearerHeader("   "));
 
-        // Not connected: only the request properties are inspected.
-        HttpURLConnection authenticated =
-            (HttpURLConnection) new URL("https://example.com/v1/jobs").openConnection();
+        CapturingConnection authenticated = new CapturingConnection();
         ApiAuth.apply(authenticated, "abc");
-        assertEquals("Bearer abc", authenticated.getRequestProperty("Authorization"));
+        assertEquals("Bearer abc", authenticated.properties.get("Authorization"));
 
-        HttpURLConnection anonymous =
-            (HttpURLConnection) new URL("https://example.com/v1/jobs").openConnection();
+        CapturingConnection anonymous = new CapturingConnection();
         ApiAuth.apply(anonymous, "");
-        assertNull(anonymous.getRequestProperty("Authorization"));
+        assertNull(anonymous.properties.get("Authorization"));
     }
 
     @Test
