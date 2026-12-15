@@ -64,6 +64,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.json.JSONArray;
@@ -145,6 +146,17 @@ public class PodmixPlaybackService extends MediaLibraryService {
         new CoalescingTaskScheduler(libraryExecutor, this::rebuildLibraryIfChanged);
     private final AtomicReference<LibrarySnapshot> librarySnapshot =
         new AtomicReference<>(LibrarySnapshot.EMPTY);
+    // Browse futures are held until the first snapshot lands: Android Auto
+    // caches an empty root answered cold and does not refresh it on
+    // notifyChildrenChanged (see FirstLibraryLoad). The parse itself
+    // stays on the background thread; only the answer waits.
+    private static final long FIRST_LIBRARY_WAIT_MS = 15_000;
+    private final ExecutorService libraryWaiters = Executors.newCachedThreadPool(runnable -> {
+        Thread thread = new Thread(runnable, "podmix-library-wait");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final FirstLibraryLoad firstLibraryLoad = new FirstLibraryLoad(libraryWaiters);
     // Last favorites state actually read or saved. The timer and the heart
     // layout read this instead of parsing preferences on the main thread.
     @Nullable private volatile FavoritesState favoritesState;
@@ -286,9 +298,10 @@ public class PodmixPlaybackService extends MediaLibraryService {
                 schedulePlaybackRecovery("player-error");
             }
         });
-        // First snapshot as early as possible: Android Auto callbacks that
-        // arrive before it is published answer from the empty snapshot and
-        // are notified as soon as the real library is ready.
+        // First snapshot as early as possible. Android Auto callbacks that
+        // arrive before it is published hold their future until it lands
+        // (FirstLibraryLoad): answering the empty snapshot and notifying
+        // afterwards left the car on "Aucun élément".
         requestLibraryRebuild();
         trackHandler.post(trackPresentationUpdater);
         trackHandler.post(playbackHealthMonitor);
@@ -777,6 +790,14 @@ public class PodmixPlaybackService extends MediaLibraryService {
             MediaSession.ControllerInfo browser,
             @Nullable LibraryParams params
         ) {
+            return afterFirstLibrary(() -> libraryRootLoaded(session, browser, params));
+        }
+
+        private ListenableFuture<LibraryResult<MediaItem>> libraryRootLoaded(
+            MediaLibrarySession session,
+            MediaSession.ControllerInfo browser,
+            @Nullable LibraryParams params
+        ) {
             MediaItem root = new MediaItem.Builder()
                 .setMediaId(ROOT_ID)
                 .setMediaMetadata(new MediaMetadata.Builder()
@@ -794,6 +815,17 @@ public class PodmixPlaybackService extends MediaLibraryService {
 
         @Override
         public ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> onGetChildren(
+            MediaLibrarySession session,
+            MediaSession.ControllerInfo browser,
+            String parentId,
+            int page,
+            int pageSize,
+            @Nullable LibraryParams params
+        ) {
+            return afterFirstLibrary(() -> childrenLoaded(session, browser, parentId, page, pageSize, params));
+        }
+
+        private ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> childrenLoaded(
             MediaLibrarySession session,
             MediaSession.ControllerInfo browser,
             String parentId,
@@ -929,6 +961,17 @@ public class PodmixPlaybackService extends MediaLibraryService {
             int pageSize,
             @Nullable LibraryParams params
         ) {
+            return afterFirstLibrary(() -> searchResultLoaded(session, browser, query, page, pageSize, params));
+        }
+
+        private ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> searchResultLoaded(
+            MediaLibrarySession session,
+            MediaSession.ControllerInfo browser,
+            String query,
+            int page,
+            int pageSize,
+            @Nullable LibraryParams params
+        ) {
             String needle = query == null ? "" : query.trim().toLowerCase();
             List<MediaItem> matches = new ArrayList<>();
             for (LibraryEntry entry : libraryEntries()) {
@@ -950,6 +993,14 @@ public class PodmixPlaybackService extends MediaLibraryService {
 
         @Override
         public ListenableFuture<LibraryResult<MediaItem>> onGetItem(
+            MediaLibrarySession session,
+            MediaSession.ControllerInfo browser,
+            String mediaId
+        ) {
+            return afterFirstLibrary(() -> itemLoaded(session, browser, mediaId));
+        }
+
+        private ListenableFuture<LibraryResult<MediaItem>> itemLoaded(
             MediaLibrarySession session,
             MediaSession.ControllerInfo browser,
             String mediaId
@@ -979,6 +1030,16 @@ public class PodmixPlaybackService extends MediaLibraryService {
 
         @Override
         public ListenableFuture<MediaItemsWithStartPosition> onSetMediaItems(
+            MediaSession session,
+            MediaSession.ControllerInfo controller,
+            List<MediaItem> mediaItems,
+            int startIndex,
+            long startPositionMs
+        ) {
+            return afterFirstLibrary(() -> setMediaItemsLoaded(session, controller, mediaItems, startIndex, startPositionMs));
+        }
+
+        private ListenableFuture<MediaItemsWithStartPosition> setMediaItemsLoaded(
             MediaSession session,
             MediaSession.ControllerInfo controller,
             List<MediaItem> mediaItems,
@@ -1146,6 +1207,14 @@ public class PodmixPlaybackService extends MediaLibraryService {
             MediaSession.ControllerInfo controller,
             List<MediaItem> mediaItems
         ) {
+            return afterFirstLibrary(() -> addMediaItemsLoaded(session, controller, mediaItems));
+        }
+
+        private ListenableFuture<List<MediaItem>> addMediaItemsLoaded(
+            MediaSession session,
+            MediaSession.ControllerInfo controller,
+            List<MediaItem> mediaItems
+        ) {
             List<MediaItem> library = allPlayableItems();
             List<MediaItem> resolved = new ArrayList<>();
             for (MediaItem requested : mediaItems) {
@@ -1308,6 +1377,21 @@ public class PodmixPlaybackService extends MediaLibraryService {
             if (mediaId.equals(item.mediaId)) return item;
         }
         return null;
+    }
+
+    /**
+     * Holds a browse answer until the first library snapshot exists, then
+     * computes it on the main thread (answers may touch the player). The
+     * loaded answers below are all immediate futures, so unwrapping them
+     * here never blocks. Warm calls stay immediate.
+     */
+    private <T> ListenableFuture<T> afterFirstLibrary(Supplier<ListenableFuture<T>> answer) {
+        return firstLibraryLoad.afterLoad(
+            this::requestLibraryRebuild,
+            FIRST_LIBRARY_WAIT_MS,
+            trackHandler::post,
+            () -> Futures.getUnchecked(answer.get())
+        );
     }
 
     /**
@@ -1603,6 +1687,7 @@ public class PodmixPlaybackService extends MediaLibraryService {
         // One atomic swap: a reader sees the whole old library or the whole
         // new one, never a list from one and indexes from the other.
         librarySnapshot.set(snapshot);
+        firstLibraryLoad.markLoaded();
         trackHandler.post(() -> {
             cachedResumeItems = null;
             cachedResumeVersion = 0;
@@ -2280,6 +2365,7 @@ public class PodmixPlaybackService extends MediaLibraryService {
         trackHandler.removeCallbacks(playbackHealthMonitor);
         trackHandler.removeCallbacks(nativeResumeSaver);
         libraryExecutor.shutdownNow();
+        libraryWaiters.shutdownNow();
         cancelPendingRecovery();
         if (connectivityManager != null && networkCallback != null) {
             try {
