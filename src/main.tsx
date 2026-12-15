@@ -5,6 +5,8 @@ import { Capacitor } from '@capacitor/core'
 import './index.css'
 import App from './App.tsx'
 import { initializeDurableStorage } from './durableStorage'
+import { getApiUrl } from './api'
+import { podmixPlayer } from './nativePlayer'
 
 class StartupErrorBoundary extends Component<{ children: ReactNode }, { error?: Error }> {
   state: { error?: Error } = {}
@@ -53,6 +55,15 @@ async function start() {
     })
   }
   await initializeDurableStorage()
+  // Adresse et jeton du serveur pour le natif (lecture du flux protégé,
+  // téléchargements), avant le premier rendu, pour qu'aucune lecture ni
+  // synchronisation ne parte sans elle. Sans effet sur le web, et un pont
+  // absent ou en échec ne doit pas empêcher l'app de s'ouvrir.
+  try {
+    await podmixPlayer.configureApiAuth(getApiUrl()).catch(() => undefined)
+  } catch {
+    // Même une adresse illisible ne doit pas empêcher l'app de s'ouvrir.
+  }
   renderApp()
 }
 

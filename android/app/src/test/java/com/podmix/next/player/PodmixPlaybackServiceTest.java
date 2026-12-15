@@ -4,6 +4,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
+import androidx.media3.common.C;
 import androidx.media3.common.Player;
 
 import org.junit.Test;
@@ -56,6 +57,41 @@ public class PodmixPlaybackServiceTest {
             true, true, Player.STATE_READY));
         assertFalse(PodmixPlaybackService.shouldRestartLiveOnPlay(
             false, false, Player.STATE_READY));
+    }
+
+    @Test
+    public void aBufferingStartNeverOverwritesAResumePosition() {
+        assertFalse(PodmixPlaybackService.shouldSaveNativeResumePosition(0));
+        assertFalse(PodmixPlaybackService.shouldSaveNativeResumePosition(4_999));
+        assertTrue(PodmixPlaybackService.shouldSaveNativeResumePosition(5_000));
+    }
+
+    @Test
+    public void anExplicitDatedZeroBeatsTheOlderResumePosition() {
+        // resetNativeResume writes position 0 with a fresh timestamp, so
+        // pausing within five seconds of "from the beginning" cannot
+        // resurrect the WebView position from before it.
+        assertEquals(C.TIME_UNSET, PodmixPlaybackService.chooseResumePosition(
+            0, 2_000, false, 600_000, 1_000, false));
+        // Listening again past five seconds saves a real position as usual.
+        assertEquals(30_000, PodmixPlaybackService.chooseResumePosition(
+            30_000, 3_000, false, 600_000, 1_000, false));
+        // Without an explicit reset the older native position still loses
+        // to a newer WebView one.
+        assertEquals(600_000, PodmixPlaybackService.chooseResumePosition(
+            0, 1_000, false, 600_000, 2_000, false));
+    }
+
+    @Test
+    public void theLibraryIdentityIsItsSignatureWhenOneWasCommitted() {
+        assertEquals("signature:abc", PodmixPlaybackService.libraryKey("abc", 42));
+        // Re-committing the same library keeps the identity, so nothing is
+        // parsed again even if a version moved.
+        assertEquals(
+            PodmixPlaybackService.libraryKey("abc", 42),
+            PodmixPlaybackService.libraryKey("abc", 43));
+        assertEquals("version:42", PodmixPlaybackService.libraryKey("", 42));
+        assertEquals("version:42", PodmixPlaybackService.libraryKey(null, 42));
     }
 
     @Test

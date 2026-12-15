@@ -218,10 +218,12 @@ def search_deezer(artist: str, title: str) -> dict | None:
             album = item.get("album") or {}
             candidates.append({
                 "url": item["link"],
+                # Taille bornée : cover_xl (1000 px) pesait sur le réseau et
+                # la mémoire du téléphone pour une vignette de liste.
                 "artworkUrl": (
-                    album.get("cover_xl")
+                    album.get("cover_medium")
                     or album.get("cover_big")
-                    or album.get("cover_medium")
+                    or album.get("cover_small")
                     or None
                 ),
                 "previewUrl": item.get("preview") or None,

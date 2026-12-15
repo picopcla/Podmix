@@ -93,6 +93,7 @@ import java.net.URL;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
@@ -324,14 +325,18 @@ public class PodmixPlayerPlugin extends Plugin implements Player.Listener {
 
     private void captureAndRecognizeMusic(PluginCall call) {
         String apiUrl = call.getString("apiUrl", "").trim().replaceAll("/+$", "");
+        // Optional backend token, sent as a Bearer header when present.
+        // Never logged.
+        String apiToken = call.getString("apiToken", "");
         if (!apiUrl.startsWith("https://") && !apiUrl.startsWith("http://")) {
             call.reject("Adresse du serveur de reconnaissance invalide");
             return;
         }
+        ApiCredentialStore.rememberIfTokenPresent(getContext(), apiUrl, apiToken);
         MUSIC_RECOGNITION_EXECUTOR.execute(() -> {
             try {
                 byte[] sample = captureMicrophoneWav(8);
-                JSObject result = postRecognitionSample(apiUrl, sample);
+                JSObject result = postRecognitionSample(apiUrl, apiToken, sample);
                 call.resolve(result);
             } catch (Exception error) {
                 Log.w(TAG, "Reconnaissance musicale impossible", error);
@@ -379,10 +384,11 @@ public class PodmixPlayerPlugin extends Plugin implements Player.Listener {
         return wav.toByteArray();
     }
 
-    private JSObject postRecognitionSample(String apiUrl, byte[] sample) throws Exception {
+    private JSObject postRecognitionSample(String apiUrl, String apiToken, byte[] sample) throws Exception {
         HttpURLConnection connection = (HttpURLConnection) new URL(apiUrl + "/v1/music-recognition").openConnection();
         connection.setConnectTimeout(12_000); connection.setReadTimeout(35_000);
         connection.setRequestMethod("POST"); connection.setDoOutput(true);
+        ApiAuth.apply(connection, apiToken);
         connection.setRequestProperty("Content-Type", "audio/wav");
         connection.setFixedLengthStreamingMode(sample.length);
         try (OutputStream output = connection.getOutputStream()) { output.write(sample); }
@@ -472,6 +478,7 @@ public class PodmixPlayerPlugin extends Plugin implements Player.Listener {
         boolean autoplay = Boolean.TRUE.equals(call.getBoolean("autoplay", false));
         try {
             List<MediaItem> items = new ArrayList<>();
+            Set<String> artworkUrls = new HashSet<>();
             for (int index = 0; index < queue.length(); index++) {
                 JSONObject source = queue.getJSONObject(index);
                 String url = source.optString("url", "");
@@ -482,13 +489,12 @@ public class PodmixPlayerPlugin extends Plugin implements Player.Listener {
                 navigation.putBoolean("podmixContinuousEpisode", source.optBoolean("continuousEpisode", false));
                 navigation.putBoolean("podmixTrackNavigation", source.optBoolean("trackNavigation", false));
                 navigation.putBoolean("podmixLive", source.optBoolean("live", false));
+                String artworkUrl = source.optString("artworkUrl", "");
+                if (!artworkUrl.isEmpty()) artworkUrls.add(artworkUrl);
                 MediaMetadata metadata = new MediaMetadata.Builder()
                     .setTitle(source.optString("title", "Podmix"))
                     .setArtist(source.optString("artist", ""))
-                    .setArtworkUri(ArtworkProvider.register(
-                        getContext(),
-                        source.optString("artworkUrl", "")
-                    ))
+                    .setArtworkUri(ArtworkProvider.uriFor(getContext(), artworkUrl))
                     .setExtras(navigation)
                     .build();
                 MediaItem.Builder itemBuilder = new MediaItem.Builder()
@@ -509,6 +515,8 @@ public class PodmixPlayerPlugin extends Plugin implements Player.Listener {
                 call.reject("La file ne contient aucune URL valide");
                 return;
             }
+            // Unknown covers of the whole queue in one preferences write.
+            ArtworkProvider.registerAll(getContext(), artworkUrls);
             withController(call, mediaController -> {
                 playbackError = "";
                 mediaController.setRepeatMode(repeatMode);
@@ -850,9 +858,7 @@ public class PodmixPlayerPlugin extends Plugin implements Player.Listener {
                 serialized.append(item);
                 appended++;
                 String artworkUrl = item.optString("artworkUrl", "");
-                if (!artworkUrl.isEmpty() && registeredArtwork.add(artworkUrl)) {
-                    ArtworkProvider.register(getContext(), artworkUrl);
-                }
+                if (!artworkUrl.isEmpty()) registeredArtwork.add(artworkUrl);
             }
             try {
                 File staging = new File(getContext().getFilesDir(), LIBRARY_STAGING_FILE);
@@ -861,6 +867,9 @@ public class PodmixPlayerPlugin extends Plugin implements Player.Listener {
                 }
                 int totalCount = previousCount + appended;
                 preferences.edit().putInt("pendingCount", totalCount).commit();
+                // Covers already known from an earlier chunk or an earlier
+                // sync are not rewritten; the new ones go in a single write.
+                ArtworkProvider.registerAll(getContext(), registeredArtwork);
                 JSObject result = new JSObject();
                 result.put("count", totalCount);
                 call.resolve(result);
@@ -898,25 +907,46 @@ public class PodmixPlayerPlugin extends Plugin implements Player.Listener {
                     stagingOutput.getFD().sync();
                 }
                 targetOutput = atomicFile.startWrite();
+                // Signature of exactly the bytes committed, taken while they
+                // are copied: re-committing an unchanged library is then
+                // recognised as no change, instead of a new version forcing
+                // the service to parse several megabytes again.
+                MessageDigest digest = MessageDigest.getInstance("SHA-256");
                 try (java.io.FileInputStream input = new java.io.FileInputStream(staging)) {
                     byte[] buffer = new byte[64 * 1024];
                     int read;
                     while ((read = input.read(buffer)) >= 0) {
-                        if (read > 0) targetOutput.write(buffer, 0, read);
+                        if (read > 0) {
+                            targetOutput.write(buffer, 0, read);
+                            digest.update(buffer, 0, read);
+                        }
                     }
+                }
+                StringBuilder signature = new StringBuilder(64);
+                for (byte item : digest.digest()) {
+                    signature.append(Character.forDigit((item >> 4) & 0x0f, 16));
+                    signature.append(Character.forDigit(item & 0x0f, 16));
                 }
                 targetOutput.getFD().sync();
                 atomicFile.finishWrite(targetOutput);
                 targetOutput = null;
                 long bytes = target.length();
+                boolean unchanged = signature.toString().equals(preferences.getString("signature", ""));
+                long version = unchanged && preferences.getLong("version", 0) > 0
+                    ? preferences.getLong("version", 0)
+                    : Math.max(System.currentTimeMillis(), preferences.getLong("version", 0) + 1);
                 preferences.edit()
                     .remove("pendingSyncId")
                     .remove("pendingCount")
                     .putInt("count", actualCount)
                     .putLong("bytes", bytes)
-                    .putLong("version", System.currentTimeMillis())
+                    .putString("signature", signature.toString())
+                    .putLong("version", version)
                     .commit();
                 if (!staging.delete()) staging.deleteOnExit();
+                // Still requested when the library is unchanged: the service
+                // compares identities and does nothing, unless it has not
+                // published a snapshot yet or an episode was completed.
                 PodmixPlaybackService.invalidateCache();
                 Log.i(TAG, "Android Auto library committed: " + actualCount + " items, " + bytes + " bytes");
                 JSObject result = new JSObject();
@@ -937,17 +967,103 @@ public class PodmixPlayerPlugin extends Plugin implements Player.Listener {
             call.reject("ids est obligatoire");
             return;
         }
-        getContext().getSharedPreferences("podmix-favorites", Context.MODE_PRIVATE)
+        SharedPreferences preferences =
+            getContext().getSharedPreferences("podmix-favorites", Context.MODE_PRIVATE);
+        // The app syncs favorites often and usually with the same ids. An
+        // unchanged set must not get a new version: that version alone used
+        // to throw the whole Android Auto library away and parse it again.
+        if (preferences.getBoolean("initialized", false)
+            && favoriteIdSet(ids).equals(favoriteIdSet(preferences.getString("trackIds", "[]")))) {
+            JSObject unchanged = new JSObject();
+            unchanged.put("count", ids.length());
+            call.resolve(unchanged);
+            return;
+        }
+        preferences
             .edit()
             .putString("trackIds", ids.toString())
             .putBoolean("initialized", true)
-            .putLong("version", System.currentTimeMillis())
+            .putLong("version",
+                Math.max(System.currentTimeMillis(), preferences.getLong("version", 0) + 1))
             .apply();
-        // Android Auto builds its "Favoris" folder from the library snapshot:
-        // rebuild it and notify the car so a favorite marked in the app shows up.
+        // Android Auto builds its "Favoris" folder from the library snapshot.
+        // The service rebuilds only those aliases in the background, from
+        // the library it already parsed, and notifies the car.
         PodmixPlaybackService.invalidateCache();
         JSObject result = new JSObject();
         result.put("count", ids.length());
+        call.resolve(result);
+    }
+
+    private static Set<String> favoriteIdSet(JSONArray ids) {
+        Set<String> result = new HashSet<>();
+        if (ids == null) return result;
+        for (int index = 0; index < ids.length(); index++) {
+            String id = ids.optString(index, "");
+            if (!id.isBlank()) result.add(id);
+        }
+        return result;
+    }
+
+    private static Set<String> favoriteIdSet(String raw) {
+        try {
+            return favoriteIdSet(new JSONArray(raw == null ? "[]" : raw));
+        } catch (Exception error) {
+            return new HashSet<>();
+        }
+    }
+
+    /**
+     * The listener explicitly starts an episode from the beginning.
+     *
+     * The frontend must call this with {@code episodeId} when, and only
+     * when, that is what the listener asked for (a "from the beginning"
+     * action, or a restart at zero), before or together with loading the
+     * episode at position zero. It writes a dated zero resume position, so
+     * pausing within the first five seconds no longer resurrects the old
+     * position. It must not be called for an ordinary load, a buffering
+     * start or a resume: the native side cannot tell those apart from a
+     * deliberate zero, which is exactly why this call exists. Android
+     * Auto's "Lire depuis le début" already does the same natively.
+     */
+    @PluginMethod
+    public void resetPlaybackResume(PluginCall call) {
+        String episodeId = call.getString("episodeId", "");
+        if (episodeId == null || episodeId.isBlank()) {
+            call.reject("episodeId est obligatoire");
+            return;
+        }
+        JSObject result = new JSObject();
+        result.put("reset", PodmixPlaybackService.resetNativeResume(getContext(), episodeId));
+        call.resolve(result);
+    }
+
+    /**
+     * Configured PodMix API URL and token, for the native requests that no
+     * plugin call carries: Media3 playback of the protected
+     * GET /v1/live-sets/stream and the offline download worker, both of
+     * which can run without the WebView (Android Auto, a WorkManager retry).
+     *
+     * The frontend should call this at startup, and again whenever the
+     * configuration changes, with {@code apiUrl} and the optional
+     * {@code apiToken} (absent or empty when the server has no token, which
+     * clears a stored one). The pair is kept in private preferences, never
+     * logged, and the token is only ever sent to that API origin.
+     */
+    @PluginMethod
+    public void configureApiAuth(PluginCall call) {
+        String apiUrl = call.getString("apiUrl", "");
+        String apiToken = call.getString("apiToken", "");
+        if (apiUrl == null) apiUrl = "";
+        apiUrl = apiUrl.trim().replaceAll("/+$", "");
+        if (!apiUrl.isEmpty()
+            && !apiUrl.startsWith("https://") && !apiUrl.startsWith("http://")) {
+            call.reject("Adresse du serveur Podmix invalide");
+            return;
+        }
+        ApiCredentialStore.save(getContext(), apiUrl, apiUrl.isEmpty() ? "" : apiToken);
+        JSObject result = new JSObject();
+        result.put("configured", !apiUrl.isEmpty());
         call.resolve(result);
     }
 
@@ -1438,8 +1554,12 @@ public class PodmixPlayerPlugin extends Plugin implements Player.Listener {
             call.reject("Adresse VPS invalide");
             return;
         }
+        // Optional backend token, forwarded to the service and never logged.
+        String apiToken = call.getString("apiToken", "");
+        ApiCredentialStore.rememberIfTokenPresent(getContext(), apiUrl, apiToken);
         Intent intent = new Intent(getContext(), WebTimestampService.class)
-            .putExtra(WebTimestampService.EXTRA_API_URL, apiUrl);
+            .putExtra(WebTimestampService.EXTRA_API_URL, apiUrl)
+            .putExtra(WebTimestampService.EXTRA_API_TOKEN, apiToken == null ? "" : apiToken);
         ContextCompat.startForegroundService(getContext(), intent);
         JSObject result = new JSObject();
         result.put("started", true);

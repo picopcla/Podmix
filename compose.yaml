@@ -2,6 +2,17 @@ services:
   api:
     build: .
     restart: unless-stopped
+    # Rotation des logs : sans elle, le journal json-file grossit sans borne.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # Limite mémoire volontairement NON posée : le conteneur a été vu à
+    # 794 Mio RSS avec le fallback audio NumPy/ffmpeg dans le même processus.
+    # Une limite devinée le ferait tuer en pleine analyse. À calibrer après
+    # mesure sur la VM (docker stats pendant un fallback), puis par exemple :
+    # mem_limit: 2g
     ports:
       - "127.0.0.1:8099:8099"
       # Relais HTTP réservé au réseau Wi-Fi : les anciennes Bose SoundTouch
@@ -9,6 +20,13 @@ services:
       - "${PODMIX_LAN_IP:-192.168.1.24}:8099:8099"
     environment:
       PODMIX_ALLOWED_ORIGINS: ${PODMIX_ALLOWED_ORIGINS:-https://podmix.mb4.fr,capacitor://localhost}
+      # Jeton d'API : vide = API sans authentification (avertissement au
+      # démarrage). Ne le poser qu'après installation de l'app à jour avec
+      # le jeton saisi. Voir docs/DEPLOYMENT.md. Jamais dans Git ni le chat.
+      PODMIX_API_TOKEN: ${PODMIX_API_TOKEN:-}
+      # Optionnels, exposés par /health tels quels (jamais inventés).
+      PODMIX_VERSION: ${PODMIX_VERSION:-}
+      PODMIX_COMMIT: ${PODMIX_COMMIT:-}
       SPOTIFY_CLIENT_ID: ${SPOTIFY_CLIENT_ID:-}
       SPOTIFY_CLIENT_SECRET: ${SPOTIFY_CLIENT_SECRET:-}
       PODMIX_TRACKLIST_SOURCES: ${PODMIX_TRACKLIST_SOURCES:-mixesdb,1001tracklists}

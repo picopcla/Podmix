@@ -6,6 +6,7 @@ import { decodeCredits } from './credits'
 import { safeSetItem } from './safeStorage'
 import { awaitCastState } from './castState'
 import { decodeTextEntities } from './text'
+import { getApiToken } from './apiToken'
 
 export type NativeResumeRecord = { episodeId: string; positionMs: number; durationMs?: number; at: number; completed?: boolean }
 
@@ -153,13 +154,15 @@ type PodmixPlayerPlugin = {
   getPendingPlaybackTarget(): Promise<{ sourceId: string; episodeId: string }>
   setVolume(options: { volume: number }): Promise<{ volume: number }>
   getVolume(): Promise<{ volume: number }>
-  recognizeMusic(options: { apiUrl: string }): Promise<MusicRecognitionResult>
+  recognizeMusic(options: { apiUrl: string; apiToken: string }): Promise<MusicRecognitionResult>
   getAppInfo(): Promise<{ versionName: string; versionCode: number; lastUpdateTime: number }>
   cacheArtwork(options: { url: string }): Promise<{ uri: string; dataUrl?: string }>
   beginLibrarySync(options: { syncId: string }): Promise<{ ok: boolean }>
   appendLibraryChunk(options: { syncId: string; items: LibraryItem[] }): Promise<{ count: number }>
   commitLibrarySync(options: { syncId: string; expectedCount: number }): Promise<LibrarySyncResult>
   syncFavorites(options: { ids: string[] }): Promise<{ count: number }>
+  configureApiAuth(options: { apiUrl: string; apiToken?: string }): Promise<{ configured: boolean }>
+  resetPlaybackResume(options: { episodeId: string }): Promise<{ reset: boolean }>
   syncResume(options: { items: Array<{ id: string; episodeId: string; title: string; artist: string; url: string; artworkUrl: string; positionSeconds: number; durationSeconds: number; updatedAtMs: number; completed?: boolean }>; completedEpisodeIds?: string[] }): Promise<{ count: number }>
   getPlaybackResume(): Promise<{ items: NativeResumeRecord[] }>
   getCompletedEpisodeIds(): Promise<{ ids: string[] }>
@@ -194,7 +197,7 @@ type PodmixPlayerPlugin = {
   searchTracklists1001(options: { query: string }): Promise<NativeTracklistSearchResult>
   fetchTracklist1001(options: { url: string; address?: string }): Promise<NativeTracklistResult>
   fetchPublishedTracklist(options: { url: string }): Promise<NativeTracklistResult>
-  startWebTimestampWorker(options: { apiUrl: string }): Promise<{ started: boolean }>
+  startWebTimestampWorker(options: { apiUrl: string; apiToken: string }): Promise<{ started: boolean }>
   addListener(eventName: 'stateChanged', listener: (state: PlayerState) => void): Promise<PluginListenerHandle>
 }
 
@@ -370,7 +373,7 @@ export const podmixPlayer = {
   },
   async recognizeMusic(options: { apiUrl: string }) {
     if (!Capacitor.isNativePlatform()) throw new Error('La reconnaissance au microphone nécessite l’application Android')
-    const result = await NativePlayer.recognizeMusic(options)
+    const result = await NativePlayer.recognizeMusic({ ...options, apiToken: getApiToken() })
     return { ...result, title: decodeTextEntities(result.title), artist: decodeTextEntities(result.artist) }
   },
   async getAppInfo() {
@@ -421,6 +424,27 @@ export const podmixPlayer = {
   async syncFavorites(ids: string[]) {
     if (!Capacitor.isNativePlatform()) return { count: ids.length }
     return NativePlayer.syncFavorites({ ids })
+  },
+  /**
+   * Adresse et jeton du serveur pour les requêtes natives qu'aucun appel
+   * plugin ne porte (lecture Media3 du flux protégé, téléchargements hors
+   * ligne). Le jeton est relu à chaque appel : un jeton effacé part en
+   * chaîne vide, ce qui efface aussi la copie native. Jamais loggé, jamais
+   * dans une URL. Sur le web, aucun pont à configurer.
+   */
+  async configureApiAuth(apiUrl: string) {
+    if (!Capacitor.isNativePlatform()) return { configured: false }
+    return NativePlayer.configureApiAuth({ apiUrl, apiToken: getApiToken() })
+  },
+  /**
+   * Reprise native à 0 horodatée, uniquement quand l'auditeur demande
+   * explicitement « Depuis le début ». Jamais pour un chargement ordinaire,
+   * un buffering ou une reprise : le natif ne peut pas les distinguer d'un
+   * zéro délibéré.
+   */
+  async resetPlaybackResume(episodeId: string) {
+    if (!Capacitor.isNativePlatform()) return { reset: false }
+    return NativePlayer.resetPlaybackResume({ episodeId })
   },
   async syncResume(items: Array<{ id: string; episodeId: string; title: string; artist: string; url: string; artworkUrl: string; positionSeconds: number; durationSeconds: number; updatedAtMs: number; completed?: boolean }>, completedEpisodeIds: string[] = []) {
     if (!Capacitor.isNativePlatform()) return { count: items.length }
@@ -598,7 +622,7 @@ export const podmixPlayer = {
   },
   async startWebTimestampWorker(apiUrl: string) {
     if (!Capacitor.isNativePlatform()) return { started: false }
-    return NativePlayer.startWebTimestampWorker({ apiUrl })
+    return NativePlayer.startWebTimestampWorker({ apiUrl, apiToken: getApiToken() })
   },
   async searchTracklists1001(query: string) {
     if (!Capacitor.isNativePlatform()) throw new Error('La recherche 1001Tracklists directe nécessite Android')

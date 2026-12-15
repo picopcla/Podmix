@@ -37,6 +37,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class WebTimestampService extends Service {
     public static final String EXTRA_API_URL = "apiUrl";
+    // Optional backend token, sent as a Bearer header. Never logged.
+    public static final String EXTRA_API_TOKEN = "apiToken";
     private static final String TAG = "PodmixWebTimestamp";
     private static final String CHANNEL_ID = "podmix-web-timestamps";
     private static final int NOTIFICATION_ID = 4302;
@@ -54,11 +56,12 @@ public final class WebTimestampService extends Service {
             stopSelf(startId);
             return START_NOT_STICKY;
         }
+        String apiToken = intent.getStringExtra(EXTRA_API_TOKEN);
         if (!busy.compareAndSet(false, true)) return START_NOT_STICKY;
         startForeground(NOTIFICATION_ID, notification("Recherche des timestamps Web…"));
         executor.execute(() -> {
             try {
-                processQueue(apiUrl.replaceAll("/+$", ""));
+                processQueue(apiUrl.replaceAll("/+$", ""), apiToken);
             } catch (Exception error) {
                 Log.e(TAG, "Worker Web interrompu", error);
             } finally {
@@ -70,13 +73,13 @@ public final class WebTimestampService extends Service {
         return START_NOT_STICKY;
     }
 
-    private void processQueue(String apiUrl) throws Exception {
+    private void processQueue(String apiUrl, String apiToken) throws Exception {
         // Le VPS prépare parfois l'épisode suivant quelques secondes après la
         // fin du précédent. Garder le service deux minutes évite de dépendre
         // d'un timer WebView qui serait suspendu en arrière-plan.
         int idlePolls = 0;
         while (idlePolls < 24 && !Thread.currentThread().isInterrupted()) {
-            if (processOne(apiUrl)) {
+            if (processOne(apiUrl, apiToken)) {
                 idlePolls = 0;
             } else {
                 idlePolls++;
@@ -85,8 +88,8 @@ public final class WebTimestampService extends Service {
         }
     }
 
-    private boolean processOne(String apiUrl) throws Exception {
-        JSONObject job = request(apiUrl + "/v1/web-timestamp-jobs/next", "GET", null);
+    private boolean processOne(String apiUrl, String apiToken) throws Exception {
+        JSONObject job = request(apiUrl + "/v1/web-timestamp-jobs/next", "GET", null, apiToken);
         String jobId = job.optString("id", "");
         if (jobId.isBlank()) return false;
         String failure = "";
@@ -107,7 +110,7 @@ public final class WebTimestampService extends Service {
                 JSONObject payload = new JSONObject();
                 payload.put("sourceUrl", parsed.getString("sourceUrl"));
                 payload.put("candidates", parsed.getJSONArray("tracks"));
-                request(apiUrl + "/v1/web-timestamp-jobs/" + jobId, "POST", payload);
+                request(apiUrl + "/v1/web-timestamp-jobs/" + jobId, "POST", payload, apiToken);
                 Log.i(TAG, "Timestamping Web terminé " + jobId);
                 return true;
             } catch (Exception error) {
@@ -117,7 +120,7 @@ public final class WebTimestampService extends Service {
         }
         JSONObject payload = new JSONObject();
         payload.put("message", failure.isBlank() ? "Aucun candidat 1001 exploitable" : failure);
-        request(apiUrl + "/v1/web-timestamp-jobs/" + jobId + "/failure", "POST", payload);
+        request(apiUrl + "/v1/web-timestamp-jobs/" + jobId + "/failure", "POST", payload, apiToken);
         return true;
     }
 
@@ -126,12 +129,13 @@ public final class WebTimestampService extends Service {
         return value.length() > 480 ? value.substring(0, 480) : value;
     }
 
-    private static JSONObject request(String address, String method, @Nullable JSONObject payload) throws Exception {
+    private static JSONObject request(String address, String method, @Nullable JSONObject payload, String apiToken) throws Exception {
         HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
         connection.setConnectTimeout(15000);
         connection.setReadTimeout(30000);
         connection.setRequestMethod(method);
         connection.setRequestProperty("Accept", "application/json");
+        ApiAuth.apply(connection, apiToken);
         if (payload != null) {
             connection.setDoOutput(true);
             connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");

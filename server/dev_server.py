@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import gzip
 import html
 import json
 import ipaddress
@@ -13,6 +14,7 @@ import hashlib
 import socket
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -86,6 +88,103 @@ SHARE_PUBLIC_BASE = os.environ.get("PODMIX_SHARE_PUBLIC_BASE", "https://podmix.m
 SHARE_BRAND_IMAGE_URL = os.environ.get("PODMIX_SHARE_BRAND_IMAGE_URL", "https://podmix.mb4.fr/podmix/favicon.svg")
 SHARE_REQUESTS: dict[str, list[float]] = {}
 SHARE_RATE_LOCK = threading.Lock()
+# En dessous de ce seuil, gzip coûte plus (CPU + en-têtes) qu'il ne rapporte.
+JSON_GZIP_MIN_BYTES = 1024
+# Un échec de pochette (pas de correspondance Deezer ou erreur réseau) est
+# mémorisé un temps borné : assez pour ne pas re-chercher à chaque affichage,
+# pas assez pour figer un titre que Deezer ajoutera plus tard.
+ARTWORK_NEGATIVE_TTL_SECONDS = max(60, int(os.environ.get("PODMIX_ARTWORK_NEGATIVE_TTL", str(6 * 60 * 60))))
+# La progression d'un job change à l'échelle de la seconde ; sonder SQLite
+# toutes les 0,12 s par client SSE ne faisait que chauffer le conteneur.
+SSE_POLL_INTERVAL_SECONDS = 1.0
+SSE_HEARTBEAT_SECONDS = 15.0
+
+
+def api_token() -> str:
+    """Jeton d'API lu dans l'environnement, jamais dans le code ni les logs.
+
+    Lu à chaque requête plutôt qu'une fois à l'import : les tests peuvent le
+    poser/retirer, et un conteneur redémarré avec la variable l'applique sans
+    autre changement. Chaîne vide = authentification désactivée (bascule
+    douce : l'app déjà installée, qui n'envoie aucun jeton, continue de
+    marcher tant que la variable n'est pas posée).
+    """
+    return os.environ.get("PODMIX_API_TOKEN", "").strip()
+
+
+def is_public_route(method: str, path: str) -> bool:
+    """Routes volontairement sans jeton, et seulement celles-ci.
+
+    - ``GET /health`` : sonde Docker/Caddy, ne révèle que statut et, si
+      l'environnement les fournit, version/commit.
+    - ``GET /s/<jeton>`` : page de partage destinée à un tiers qui n'a pas
+      l'app. Le jeton est ``secrets.token_urlsafe(24)`` (192 bits), stocké
+      haché en base, avec expiration (30 jours par défaut). La création
+      (``POST /v1/shares``) reste protégée.
+    - ``GET|HEAD /v1/cast/<jeton>`` : relais audio consommé par une enceinte
+      (Bose SoundTouch / Cast), incapable d'envoyer un en-tête
+      ``Authorization``. Le jeton est un UUID4 aléatoire (122 bits), à durée
+      de vie bornée (24 h par défaut), créé uniquement via
+      ``POST /v1/cast/sessions``, qui reste protégé. Le format est vérifié
+      ici pour que ``/v1/cast/sessions`` ne devienne jamais public.
+
+    Tout le reste de l'API — y compris le flux ``/v1/live-sets/stream`` et le
+    SSE des jobs — exige le jeton dès que ``PODMIX_API_TOKEN`` est posé.
+    """
+    if method == "GET" and path == "/health":
+        return True
+    if method == "GET" and re.fullmatch(r"/s/[A-Za-z0-9_-]{20,128}", path):
+        return True
+    if method in {"GET", "HEAD"} and re.fullmatch(r"/v1/cast/[0-9a-f]{32}", path):
+        return True
+    return False
+
+
+def request_authorized(headers) -> bool:
+    token = api_token()
+    if not token:
+        return True
+    scheme, _, provided = str(headers.get("Authorization", "") or "").partition(" ")
+    if scheme.casefold() != "bearer" or not provided.strip():
+        return False
+    # Comparaison à temps constant, sur les octets pour accepter n'importe
+    # quel en-tête sans lever (compare_digest refuse le texte non ASCII).
+    return secrets.compare_digest(provided.strip().encode("utf-8"), token.encode("utf-8"))
+
+
+def json_bytes(payload: object) -> bytes:
+    return json.dumps(payload, ensure_ascii=False).encode()
+
+
+def content_etag(body: bytes) -> str:
+    """ETag fort et stable du corps JSON non compressé."""
+    return f'"{hashlib.sha256(body).hexdigest()}"'
+
+
+def etag_matches(if_none_match: str | None, etag: str) -> bool:
+    """Comparaison faible d'``If-None-Match`` (RFC 9110) : liste, ``*``, ``W/``."""
+    if not if_none_match:
+        return False
+    candidates = [item.strip() for item in str(if_none_match).split(",")]
+    if "*" in candidates:
+        return True
+    return any(candidate.removeprefix("W/") == etag for candidate in candidates)
+
+
+def accepts_gzip(accept_encoding: str | None) -> bool:
+    qualities: dict[str, float] = {}
+    for item in str(accept_encoding or "").split(","):
+        coding, _, parameters = item.strip().partition(";")
+        coding = coding.strip().casefold()
+        if coding not in {"gzip", "*"}:
+            continue
+        quality = re.search(r"q\s*=\s*([0-9.]+)", parameters)
+        try:
+            qualities[coding] = float(quality.group(1)) if quality else 1.0
+        except ValueError:
+            qualities[coding] = 1.0
+    # Un « gzip;q=0 » explicite l'emporte sur un « * » permissif.
+    return qualities.get("gzip", qualities.get("*", 0.0)) > 0
 
 
 def allow_music_recognition(client_address: str) -> bool:
@@ -346,6 +445,7 @@ def resolve_catalog_links(artist: str, title: str) -> dict:
         "youtubeUrl": ("youtube_url", search_youtube),
     }
     matches: dict[str, dict | None] = {}
+    failed: set[str] = set()
     for response_key, (column, search) in searches.items():
         column_value = cached[column] if cached else None
         if column_value is not None:
@@ -357,7 +457,11 @@ def resolve_catalog_links(artist: str, title: str) -> dict:
         try:
             matches[response_key] = search(artist, title)
         except Exception:
+            # Une panne réseau n'est pas une absence confirmée : ne rien
+            # persister pour ce service, il sera retenté au prochain appel
+            # au lieu de rester vide pour toujours.
             matches[response_key] = None
+            failed.add(response_key)
         resolved[response_key] = (matches[response_key] or {}).get("url")
 
     artwork_url = cached_payload.get("artworkUrl") or next(
@@ -365,7 +469,14 @@ def resolve_catalog_links(artist: str, title: str) -> dict:
         None,
     )
     merged_payload = {**cached_payload, **resolved, "artworkUrl": artwork_url}
-    stored_urls = tuple(str(resolved[key] or "") for key in ("deezerUrl", "spotifyUrl", "youtubeUrl"))
+    for response_key in failed:
+        merged_payload.pop(response_key, None)
+    if artwork_url:
+        merged_payload.pop("_artworkNegativeUntil", None)
+    stored_urls = tuple(
+        None if key in failed else str(resolved[key] or "")
+        for key in ("deezerUrl", "spotifyUrl", "youtubeUrl")
+    )
     with DB_LOCK, connect() as database:
         database.execute(
             """INSERT INTO catalog_cache (
@@ -380,6 +491,71 @@ def resolve_catalog_links(artist: str, title: str) -> dict:
             (cache_key, json.dumps(merged_payload, ensure_ascii=False), now(), *stored_urls),
         )
     return {"artworkUrl": artwork_url, **resolved}
+
+
+def resolve_catalog_artwork(artist: str, title: str) -> str | None:
+    """Pochette Deezer via le cache SQLite, échecs compris (TTL borné).
+
+    ``/v1/catalog/artwork`` cherchait auparavant Deezer à chaque appel, y
+    compris pour les titres introuvables. Un succès est partagé avec
+    ``resolve_catalog_links`` (même ligne de cache) ; un échec — pas de
+    correspondance ou erreur réseau — est mémorisé
+    ``ARTWORK_NEGATIVE_TTL_SECONDS`` puis retenté. Les colonnes de liens des
+    autres services ne sont jamais écrasées, et un échec ne fige pas
+    ``deezer_url`` à vide.
+    """
+    cache_key = catalog_cache_key(artist, title)
+    with DB_LOCK, connect() as database:
+        cached = database.execute(
+            "SELECT response_json, deezer_url, spotify_url, youtube_url FROM catalog_cache WHERE cache_key = ?",
+            (cache_key,),
+        ).fetchone()
+    try:
+        payload = json.loads(cached["response_json"]) if cached else {}
+    except json.JSONDecodeError:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    if payload.get("artworkUrl"):
+        return str(payload["artworkUrl"])
+    try:
+        negative_until = float(payload.get("_artworkNegativeUntil") or 0)
+    except (TypeError, ValueError):
+        negative_until = 0.0
+    if negative_until > time.time():
+        return None
+    try:
+        match = search_deezer(artist, title)
+    except Exception:
+        match = None
+    artwork_url = (match or {}).get("artworkUrl") or None
+    deezer_url = cached["deezer_url"] if cached else None
+    if artwork_url:
+        payload["artworkUrl"] = artwork_url
+        payload.pop("_artworkNegativeUntil", None)
+        if (match or {}).get("url"):
+            payload["deezerUrl"] = match["url"]
+            deezer_url = match["url"]
+    else:
+        payload["_artworkNegativeUntil"] = time.time() + ARTWORK_NEGATIVE_TTL_SECONDS
+    with DB_LOCK, connect() as database:
+        database.execute(
+            """INSERT INTO catalog_cache (
+                 cache_key, response_json, created_at, deezer_url, spotify_url, youtube_url
+               ) VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(cache_key) DO UPDATE SET
+                 response_json = excluded.response_json,
+                 created_at = excluded.created_at,
+                 deezer_url = excluded.deezer_url,
+                 spotify_url = excluded.spotify_url,
+                 youtube_url = excluded.youtube_url""",
+            (
+                cache_key, json.dumps(payload, ensure_ascii=False), now(), deezer_url,
+                cached["spotify_url"] if cached else None,
+                cached["youtube_url"] if cached else None,
+            ),
+        )
+    return artwork_url
 
 
 def share_token_hash(token: str) -> str:
@@ -549,6 +725,37 @@ def complete_web_timestamp_job(job_id: str, payload: dict) -> dict:
     return get_job(job_id) or {}
 
 
+def youtube_timestamp_fallback(job: dict, context: dict) -> dict | None:
+    """Resolve a YouTube description/comments tracklist after Android's 1001 pass."""
+
+    title = str(context.get("title") or "").strip()
+    known_tracks = job.get("tracks") or context.get("rssTracks") or []
+    if not title or len(known_tracks) < 2:
+        return None
+    reference = context.get("referenceFirstTrack") or known_tracks[0]
+    duration = float(job.get("duration") or 0)
+    try:
+        results = search_episode_tracklist_candidates(title, known_tracks, limit=8)
+    except Exception:
+        return None
+    for result in results:
+        url = str(result.get("url") or "").strip()
+        domain = str(result.get("domain") or "").casefold()
+        if domain not in {"youtube.com", "youtu.be", "www.youtube.com"}:
+            continue
+        try:
+            discovery = discover_tracklist(url)
+        except Exception:
+            continue
+        candidates = discovery.get("candidates") or []
+        if _authoritative_external_candidates(candidates, reference, duration):
+            return {
+                "sourceUrl": str(discovery.get("sourceUrl") or url),
+                "candidates": candidates,
+            }
+    return None
+
+
 def fail_web_timestamp_job(job_id: str, message: str) -> dict:
     job = get_job(job_id)
     if not job:
@@ -557,6 +764,10 @@ def fail_web_timestamp_job(job_id: str, message: str) -> dict:
     if len(clean_message) > 500:
         clean_message = clean_message[:497] + "..."
     context = get_job_context(job_id)
+    if context.get("webQueue"):
+        youtube = youtube_timestamp_fallback(job, context)
+        if youtube:
+            return complete_web_timestamp_job(job_id, youtube)
     known_tracks = job.get("tracks") or context.get("rssTracks") or []
     fallback_source = audio_fallback_source_url(context)
     audio_fallback_allowed = (
@@ -627,6 +838,25 @@ def get_job(job_id: str) -> dict | None:
     with DB_LOCK, connect() as database:
         row = database.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
     return row_to_job(row) if row else None
+
+
+def get_jobs(job_ids: list[str]) -> list[dict]:
+    """Plusieurs statuts en une requête SQL, dans l'ordre demandé.
+
+    Les identifiants inconnus sont simplement absents du résultat : le client
+    peut rafraîchir toute sa file en un appel au lieu d'un SSE ou d'un GET par
+    job.
+    """
+    unique = list(dict.fromkeys(job_id for job_id in job_ids if job_id))
+    if not unique:
+        return []
+    placeholders = ", ".join("?" for _ in unique)
+    with DB_LOCK, connect() as database:
+        rows = database.execute(
+            f"SELECT * FROM jobs WHERE id IN ({placeholders})", unique
+        ).fetchall()
+    by_id = {row["id"]: row_to_job(row) for row in rows}
+    return [by_id[job_id] for job_id in unique if job_id in by_id]
 
 
 def get_job_by_request_key(request_key: str) -> dict | None:
@@ -1101,14 +1331,54 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", origin if origin in allowed else "http://localhost:5173")
         self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Filename")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Filename, Authorization, If-None-Match")
+        self.send_header("Access-Control-Expose-Headers", "ETag")
 
-    def json_response(self, payload: dict, status: int = 200) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode()
+    def require_auth(self, method: str, path: str) -> bool:
+        """Vrai si la requête peut continuer ; sinon répond 401 en JSON."""
+        if is_public_route(method, path) or request_authorized(self.headers):
+            return True
+        # Le corps éventuel n'est pas lu : fermer plutôt que laisser le
+        # prochain message HTTP/1.1 commencer au milieu de ce corps.
+        self.close_connection = True
+        self.json_response(
+            {"error": "unauthorized", "message": "Jeton d’API Podmix requis"},
+            401,
+            extra_headers={"WWW-Authenticate": 'Bearer realm="podmix-api"'},
+        )
+        return False
+
+    def json_response(
+        self,
+        payload: dict,
+        status: int = 200,
+        etag: str | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        body = json_bytes(payload)
         self.send_response(status); self.cors()
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Vary", "Accept-Encoding")
+        if etag:
+            self.send_header("ETag", etag)
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, value)
+        # Gzip uniquement pour le JSON assez gros pour en valoir la peine ;
+        # les flux audio et SSE ne passent jamais par ici.
+        if len(body) >= JSON_GZIP_MIN_BYTES and accepts_gzip(self.headers.get("Accept-Encoding")):
+            compressed = gzip.compress(body, compresslevel=6)
+            if len(compressed) < len(body):
+                body = compressed
+                self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(body))); self.end_headers()
-        self.wfile.write(body)
+        if getattr(self, "command", "") != "HEAD":
+            self.wfile.write(body)
+
+    def not_modified_response(self, etag: str) -> None:
+        self.send_response(304); self.cors()
+        self.send_header("ETag", etag)
+        self.send_header("Vary", "Accept-Encoding")
+        self.end_headers()
 
     def html_response(self, body: bytes, status: int = 200) -> None:
         self.send_response(status)
@@ -1122,6 +1392,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_OPTIONS(self) -> None:
+        # Pré-vol CORS : le navigateur l'envoie sans Authorization, et la
+        # réponse ne contient aucune donnée.
         self.send_response(204); self.cors(); self.send_header("Content-Length", "0"); self.end_headers()
 
     def relay_cast(self, token: str, head_only: bool = False) -> None:
@@ -1404,6 +1676,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_HEAD(self) -> None:
         parsed_url = urlparse(self.path)
+        if not self.require_auth("HEAD", parsed_url.path):
+            return
         parts = parsed_url.path.strip("/").split("/")
         if len(parts) == 3 and parts[:2] == ["v1", "cast"]:
             self.relay_cast(parts[2], head_only=True)
@@ -1418,6 +1692,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed_url = urlparse(self.path)
         path = parsed_url.path
+        if not self.require_auth("GET", path):
+            return
         share_match = re.fullmatch(r"/s/([A-Za-z0-9_-]{20,128})", path)
         if share_match:
             token = share_match.group(1)
@@ -1428,7 +1704,17 @@ class Handler(BaseHTTPRequestHandler):
             self.html_response(render_share_page(share, f"{SHARE_PUBLIC_BASE}/{token}", SHARE_BRAND_IMAGE_URL))
             return
         if path == "/health":
-            self.json_response({"status": "healthy", "service": "podmix-api", "mode": "rss-web-ai"})
+            payload = {
+                "status": "healthy", "service": "podmix-api", "mode": "rss-web-ai",
+                "authRequired": bool(api_token()),
+            }
+            # Uniquement si le déploiement les fournit : jamais de version
+            # inventée dans le code.
+            for field, variable in (("version", "PODMIX_VERSION"), ("commit", "PODMIX_COMMIT")):
+                value = os.environ.get(variable, "").strip()
+                if value:
+                    payload[field] = value
+            self.json_response(payload)
             return
         parts = path.strip("/").split("/")
         if len(parts) == 3 and parts[:2] == ["v1", "cast"]:
@@ -1506,16 +1792,28 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache"); self.send_header("Connection", "keep-alive"); self.end_headers()
                 signature = None
+                last_write = time.monotonic()
                 try:
                     while True:
                         job = get_job(parts[2])
+                        if not job:
+                            # Job supprimé (actualisation forcée) : fermer
+                            # proprement, le client repassera en sondage.
+                            break
                         current = (job["status"], job["progress"], job["stage"])
                         if current != signature:
                             self.wfile.write(f"event: job.updated\ndata: {json.dumps(job, ensure_ascii=False)}\n\n".encode())
                             self.wfile.flush(); signature = current
+                            last_write = time.monotonic()
+                        elif time.monotonic() - last_write >= SSE_HEARTBEAT_SECONDS:
+                            # Commentaire SSE : garde la connexion vivante et
+                            # fait échouer l'écriture si le client a disparu.
+                            self.wfile.write(b": keep-alive\n\n")
+                            self.wfile.flush()
+                            last_write = time.monotonic()
                         if job["status"] in {"completed", "failed", "cancelled"}:
                             break
-                        time.sleep(0.12)
+                        time.sleep(SSE_POLL_INTERVAL_SECONDS)
                 except (BrokenPipeError, ConnectionResetError):
                     pass
                 self.close_connection = True
@@ -1525,6 +1823,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
+        if not self.require_auth("POST", path):
+            return
+        if path == "/v1/detection-jobs/statuses":
+            length = int(self.headers.get("Content-Length", "0"))
+            try:
+                payload = json.loads(self.rfile.read(length) or b"{}")
+                requested = payload.get("ids") or []
+                if not isinstance(requested, list) or len(requested) > 100:
+                    raise ValueError("100 jobs maximum")
+                job_ids = [str(job_id).strip()[:200] for job_id in requested]
+            except (AttributeError, json.JSONDecodeError, TypeError, ValueError) as error:
+                self.json_response({"error": "invalid_request", "message": str(error)}, 400)
+                return
+            self.json_response({"items": get_jobs(job_ids)})
+            return
         if path == "/v1/shares":
             length = int(self.headers.get("Content-Length", "0"))
             if length <= 0 or length > 32_000:
@@ -1619,13 +1932,9 @@ class Handler(BaseHTTPRequestHandler):
                     title = str(item.get("title") or "").strip()[:300]
                     if not key or not artist or not title:
                         continue
-                    try:
-                        match = search_deezer(artist, title)
-                    except Exception:
-                        match = None
                     items.append({
                         "key": key,
-                        "artworkUrl": (match or {}).get("artworkUrl"),
+                        "artworkUrl": resolve_catalog_artwork(artist, title),
                     })
             except (AttributeError, json.JSONDecodeError, TypeError, ValueError) as error:
                 self.json_response({"error": "invalid_request", "message": str(error)}, 400)
@@ -1643,7 +1952,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_response({"error": "invalid_feed", "message": str(error)}, 400); return
             except Exception as error:
                 self.json_response({"error": "feed_unavailable", "message": str(error)}, 502); return
-            self.json_response(feed, 201); return
+            # ETag du contenu exact : un flux inchangé (l'amont est lui-même
+            # mis en cache dans feeds.py) ne redescend pas en entier sur le
+            # téléphone. Le 201 historique est conservé pour une réponse
+            # fraîche afin de ne pas casser l'app installée.
+            etag = content_etag(json_bytes(feed))
+            if etag_matches(self.headers.get("If-None-Match"), etag):
+                self.not_modified_response(etag)
+                return
+            self.json_response(feed, 201, etag=etag); return
         if path == "/v1/catalog/dj":
             length = int(self.headers.get("Content-Length", "0"))
             try:
@@ -1923,7 +2240,10 @@ class Handler(BaseHTTPRequestHandler):
         self.json_response({"error": "not_found"}, 404)
 
     def do_DELETE(self) -> None:
-        parts = urlparse(self.path).path.strip("/").split("/")
+        path = urlparse(self.path).path
+        if not self.require_auth("DELETE", path):
+            return
+        parts = path.strip("/").split("/")
         if len(parts) != 3 or parts[:2] != ["v1", "detection-jobs"] or not get_job(parts[2]):
             self.json_response({"error": "job_not_found"}, 404); return
         update_job(parts[2], status="cancelled", stage="Recherche annulée")
@@ -1933,5 +2253,14 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     initialize()
     start_worker()
+    if not api_token():
+        print(
+            "AVERTISSEMENT : PODMIX_API_TOKEN est absent ou vide — l'API Podmix "
+            "répond SANS authentification (analyses, jobs Web, relais, "
+            "reconnaissance musicale). Posez la variable dès que l'app à jour, "
+            "avec le jeton saisi, est installée. Voir docs/DEPLOYMENT.md.",
+            file=sys.stderr,
+            flush=True,
+        )
     print(f"Podmix API disponible sur http://{HOST}:{PORT}")
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()

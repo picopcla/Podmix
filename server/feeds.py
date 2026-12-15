@@ -2,11 +2,25 @@
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import ipaddress
 import socket
+import threading
 import xml.etree.ElementTree as ET
+import zlib
+from urllib.error import HTTPError
 from urllib.parse import urlparse, urlunparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+MAX_FEED_BYTES = 5_000_000
+# Cache amont en mémoire, borné : validateurs (ETag / Last-Modified), empreinte
+# du corps et résultat déjà parsé. Un refresh de tous les flux ne re-télécharge
+# et ne re-parse que ce qui a changé ; rien n'est persisté, donc un redémarrage
+# repart simplement d'un cache vide. Pas de catalogue incrémental serveur.
+FEED_CACHE_MAX_ENTRIES = 32
+_FEED_CACHE: dict[tuple[str, str, int], dict] = {}
+_FEED_CACHE_LOCK = threading.Lock()
 
 try:
     from .tracklist import align_tracklist, parse_tracklist
@@ -38,15 +52,70 @@ class _SafeRedirects(HTTPRedirectHandler):
         )
 
 
+def _cached_feed(key: tuple[str, str, int]) -> dict | None:
+    with _FEED_CACHE_LOCK:
+        entry = _FEED_CACHE.pop(key, None)
+        if entry is not None:
+            _FEED_CACHE[key] = entry  # le plus récemment utilisé en dernier
+        return entry
+
+
+def _store_feed(key: tuple[str, str, int], entry: dict) -> None:
+    with _FEED_CACHE_LOCK:
+        _FEED_CACHE.pop(key, None)
+        _FEED_CACHE[key] = entry
+        while len(_FEED_CACHE) > FEED_CACHE_MAX_ENTRIES:
+            _FEED_CACHE.pop(next(iter(_FEED_CACHE)))
+
+
 def import_feed(url: str, kind: str = "podcast", limit: int = 100) -> dict:
     if kind not in {"podcast", "show"}:
         raise ValueError("Type de flux invalide")
     safe_url = _safe_url(url)
-    request = Request(safe_url, headers={"User-Agent": "Podmix/2.0"})
-    with build_opener(_SafeRedirects()).open(request, timeout=12) as response:
-        payload = response.read(5_000_001)
-    if len(payload) > 5_000_000:
+    episode_limit = min(500, max(1, int(limit)))
+    key = (safe_url, kind, episode_limit)
+    cached = _cached_feed(key)
+    headers = {"User-Agent": "Podmix/2.0", "Accept-Encoding": "gzip"}
+    if cached:
+        if cached.get("etag"):
+            headers["If-None-Match"] = cached["etag"]
+        if cached.get("lastModified"):
+            headers["If-Modified-Since"] = cached["lastModified"]
+    request = Request(safe_url, headers=headers)
+    try:
+        with build_opener(_SafeRedirects()).open(request, timeout=12) as response:
+            payload = response.read(MAX_FEED_BYTES + 1)
+            response_headers = getattr(response, "headers", None) or {}
+            encoding = str(response_headers.get("Content-Encoding") or "").casefold()
+            etag = response_headers.get("ETag")
+            last_modified = response_headers.get("Last-Modified")
+    except HTTPError as error:
+        if error.code == 304 and cached:
+            return copy.deepcopy(cached["feed"])
+        raise
+    if len(payload) > MAX_FEED_BYTES:
         raise ValueError("Flux trop volumineux")
+    if encoding == "gzip":
+        # Décompression bornée : un corps gzip piégé ne doit pas gonfler
+        # au-delà de la limite déjà appliquée au flux en clair.
+        payload = zlib.decompressobj(31).decompress(payload, MAX_FEED_BYTES + 1)
+        if len(payload) > MAX_FEED_BYTES:
+            raise ValueError("Flux trop volumineux")
+    body_hash = hashlib.sha256(payload).hexdigest()
+    if cached and cached.get("bodyHash") == body_hash:
+        # L'amont n'a pas de validateurs (ou les ignore) mais le corps est
+        # identique : garder le parsé, rafraîchir les validateurs reçus.
+        _store_feed(key, {**cached, "etag": etag, "lastModified": last_modified})
+        return copy.deepcopy(cached["feed"])
+    feed = _parse_feed(payload, safe_url, kind, episode_limit)
+    _store_feed(key, {
+        "etag": etag, "lastModified": last_modified,
+        "bodyHash": body_hash, "feed": copy.deepcopy(feed),
+    })
+    return feed
+
+
+def _parse_feed(payload: bytes, safe_url: str, kind: str, episode_limit: int) -> dict:
     root = ET.fromstring(payload)
     channel = next((node for node in root.iter() if node.tag.split("}")[-1] in {"channel", "feed"}), root)
     image = ""
@@ -55,7 +124,6 @@ def import_feed(url: str, kind: str = "podcast", limit: int = 100) -> dict:
             image = node.attrib.get("href") or _text(node, ("url",)) or (node.text or "").strip()
             if image:
                 break
-    episode_limit = min(500, max(1, int(limit)))
     episodes = []
     for index, item in enumerate(node for node in channel.iter() if node.tag.split("}")[-1] in {"item", "entry"}):
         enclosure = next((child for child in item.iter() if child.tag.split("}")[-1] == "enclosure" and child.attrib.get("url")), None)

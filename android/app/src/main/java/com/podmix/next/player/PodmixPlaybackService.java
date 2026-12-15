@@ -54,11 +54,16 @@ import java.io.InputStreamReader;
 import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.json.JSONArray;
@@ -118,8 +123,6 @@ public class PodmixPlaybackService extends MediaLibraryService {
     @Nullable private ConnectivityManager.NetworkCallback networkCallback;
     @Nullable private ConnectivityManager connectivityManager;
     private String lastCustomLayoutSignature = "";
-    private final Map<String, LibraryEntry> cachedEntriesByMediaId = new HashMap<>();
-    private final Map<String, List<LibraryEntry>> cachedTracksByEpisodeId = new HashMap<>();
     private final Runnable playbackHealthMonitor = new Runnable() {
         @Override public void run() {
             monitorPlaybackHealth();
@@ -127,14 +130,26 @@ public class PodmixPlaybackService extends MediaLibraryService {
         }
     };
     
-    // Cache en mémoire pour éviter de parser le JSON à chaque appel
-    private List<LibraryEntry> cachedLibraryEntries = null;
-    private Set<String> cachedFavoriteIds = null;
+    // The Android Auto library is several megabytes of JSON. It is rebuilt
+    // on this single background thread, never on the main thread, and a
+    // burst of invalidations coalesces into at most one rebuild in flight
+    // plus one following it. Readers (Media3 callbacks, Android Auto, the
+    // 750 ms track-title timer) only ever see the last published immutable
+    // snapshot, swapped in one atomic reference write.
+    private final ExecutorService libraryExecutor = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "podmix-library");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final CoalescingTaskScheduler libraryRebuilds =
+        new CoalescingTaskScheduler(libraryExecutor, this::rebuildLibraryIfChanged);
+    private final AtomicReference<LibrarySnapshot> librarySnapshot =
+        new AtomicReference<>(LibrarySnapshot.EMPTY);
+    // Last favorites state actually read or saved. The timer and the heart
+    // layout read this instead of parsing preferences on the main thread.
+    @Nullable private volatile FavoritesState favoritesState;
+    // Small resume list, confined to the main thread.
     private List<MediaItem> cachedResumeItems = null;
-    
-    // Versions en cache pour détecter les changements
-    private long cachedLibraryVersion = 0;
-    private long cachedFavoritesVersion = 0;
     private long cachedResumeVersion = 0;
 
     @Override
@@ -176,13 +191,24 @@ public class PodmixPlaybackService extends MediaLibraryService {
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(30_000)
             .setReadTimeoutMs(25_000);
+        // Same settings for the PodMix API itself, whose stream endpoint is
+        // protected, but without cross-protocol redirects: Media3 follows
+        // those by hand and re-applies every header to each hop, token
+        // included. ApiHttpDataSourceFactory picks per request, and only a
+        // URL of the configured API ever gets the header.
+        DefaultHttpDataSource.Factory apiHttpFactory = new DefaultHttpDataSource.Factory()
+            .setUserAgent("Podmix/1.0.66 (Android)")
+            .setAllowCrossProtocolRedirects(false)
+            .setConnectTimeoutMs(30_000)
+            .setReadTimeoutMs(25_000);
         
         // Création ExoPlayer sans cache (le cache SimpleCache causait un crash)
         // DefaultDataSource délègue les flux réseau à notre factory HTTP mais
         // conserve la prise en charge des URI file:// et content://. Sans lui,
         // un épisode téléchargé pouvait être affiché « Disponible » sans que
         // le lecteur puisse ouvrir son fichier local.
-        DefaultDataSource.Factory dataSourceFactory = new DefaultDataSource.Factory(this, httpFactory);
+        DefaultDataSource.Factory dataSourceFactory = new DefaultDataSource.Factory(
+            this, new ApiHttpDataSourceFactory(this, httpFactory, apiHttpFactory));
         player = new ExoPlayer.Builder(this)
             .setTrackSelector(trackSelector)
             .setMediaSourceFactory(new DefaultMediaSourceFactory(this)
@@ -260,6 +286,10 @@ public class PodmixPlaybackService extends MediaLibraryService {
                 schedulePlaybackRecovery("player-error");
             }
         });
+        // First snapshot as early as possible: Android Auto callbacks that
+        // arrive before it is published answer from the empty snapshot and
+        // are notified as soon as the real library is ready.
+        requestLibraryRebuild();
         trackHandler.post(trackPresentationUpdater);
         trackHandler.post(playbackHealthMonitor);
         trackHandler.postDelayed(nativeResumeSaver, NATIVE_RESUME_SAVE_MS);
@@ -274,6 +304,10 @@ public class PodmixPlaybackService extends MediaLibraryService {
     // records the position itself, under the plain episode id.
     static final String NATIVE_RESUME_PREFS = "podmix-native-resume";
     private static final long NATIVE_RESUME_SAVE_MS = 10_000;
+    private static final long NATIVE_RESUME_MIN_SAVE_MS = 5_000;
+    // The service (main thread) and the plugin (bridge thread) both write
+    // the native resume store.
+    private static final Object NATIVE_RESUME_LOCK = new Object();
     private static final String LAST_PLAYED_KEY = "lastEpisodeId";
 
     private final Runnable nativeResumeSaver = new Runnable() {
@@ -310,7 +344,7 @@ public class PodmixPlaybackService extends MediaLibraryService {
         Bundle extras = item.mediaMetadata.extras;
         if (!episodeId.equals(item.mediaId)
             || (extras != null && episodeId.equals(extras.getString(MainActivity.EXTRA_EPISODE_ID, "")))
-            || episodeContainerFor(item.mediaId, libraryEntries()) != null) return episodeId;
+            || episodeContainerFor(item.mediaId, currentLibrarySnapshot()) != null) return episodeId;
         return "";
     }
 
@@ -322,12 +356,17 @@ public class PodmixPlaybackService extends MediaLibraryService {
         if (episodeId.isEmpty()) return;
         long positionMs = Math.max(0, player.getCurrentPosition());
         long durationMs = player.getDuration();
-        if (positionMs < 5_000) return; // never overwrite a real position with a fresh start
+        // Never overwrite a real position with a fresh start: a player that
+        // is still buffering, or was just prepared at zero, says nothing
+        // about what the listener wants. An explicit "from the beginning"
+        // goes through resetNativeResume instead.
+        if (!shouldSaveNativeResumePosition(positionMs)) return;
         if (durationMs != C.TIME_UNSET && durationMs > 0
             && positionMs >= (long) (durationMs * 0.98)) {
             clearNativeResume(item);
             return;
         }
+        synchronized (NATIVE_RESUME_LOCK) {
         try {
             SharedPreferences prefs = getSharedPreferences(NATIVE_RESUME_PREFS, MODE_PRIVATE);
             JSONObject all = new JSONObject(prefs.getString("items", "{}"));
@@ -352,11 +391,62 @@ public class PodmixPlaybackService extends MediaLibraryService {
         } catch (Exception error) {
             Log.w("PodmixService", "Unable to save native resume position", error);
         }
+        }
+    }
+
+    static boolean shouldSaveNativeResumePosition(long positionMs) {
+        return positionMs >= NATIVE_RESUME_MIN_SAVE_MS;
+    }
+
+    /**
+     * Explicit "play from the beginning": writes a dated zero position, so
+     * pausing before five seconds cannot resurrect the previous resume
+     * point (the periodic saver deliberately ignores positions under five
+     * seconds, and a dated zero beats an older WebView position in
+     * {@link #chooseResumePosition}).
+     *
+     * This is the one thing the native side cannot guess: a player prepared
+     * at zero because it is buffering looks exactly like a listener who
+     * asked for the beginning. Android Auto's "Lire depuis le début" calls
+     * it directly; the phone UI must call the plugin method
+     * {@code resetPlaybackResume} with the episode id when, and only when,
+     * the listener explicitly starts an episode from the beginning.
+     */
+    static boolean resetNativeResume(Context context, @Nullable String rawEpisodeId) {
+        String episodeId = plainEpisodeId(rawEpisodeId);
+        if (episodeId.isEmpty()) return false;
+        synchronized (NATIVE_RESUME_LOCK) {
+            try {
+                SharedPreferences prefs =
+                    context.getSharedPreferences(NATIVE_RESUME_PREFS, Context.MODE_PRIVATE);
+                JSONObject all = new JSONObject(prefs.getString("items", "{}"));
+                JSONObject old = all.optJSONObject(episodeId);
+                // Keep the known title/URL: only the position starts over.
+                JSONObject entry = old == null ? new JSONObject() : old;
+                entry.put("episodeId", episodeId);
+                entry.put("id", RESUME_PREFIX + episodeId);
+                entry.put("positionMs", 0);
+                entry.put("at", System.currentTimeMillis());
+                entry.put("completed", false);
+                all.put(episodeId, entry);
+                pruneNativeResume(all, false, 20);
+                prefs.edit().putString("items", all.toString()).apply();
+            } catch (Exception error) {
+                Log.w("PodmixService", "Unable to reset native resume position", error);
+                return false;
+            }
+        }
+        PodmixPlaybackService service = activeService.get();
+        if (service != null) {
+            service.trackHandler.post(() -> service.cachedResumeItems = null);
+        }
+        return true;
     }
 
     private void clearNativeResume(@Nullable MediaItem item) {
         String episodeId = durableEpisodeId(item);
         if (episodeId.isEmpty()) return;
+        synchronized (NATIVE_RESUME_LOCK) {
         try {
             SharedPreferences prefs = getSharedPreferences(NATIVE_RESUME_PREFS, MODE_PRIVATE);
             JSONObject all = new JSONObject(prefs.getString("items", "{}"));
@@ -375,9 +465,10 @@ public class PodmixPlaybackService extends MediaLibraryService {
         } catch (Exception error) {
             Log.w("PodmixService", "Unable to keep native playback completion", error);
         }
+        }
     }
 
-    private void pruneNativeResume(JSONObject all, boolean completed, int limit) {
+    private static void pruneNativeResume(JSONObject all, boolean completed, int limit) {
         List<String> candidates = new ArrayList<>();
         java.util.Iterator<String> keys = all.keys();
         while (keys.hasNext()) {
@@ -656,7 +747,10 @@ public class PodmixPlaybackService extends MediaLibraryService {
                     new SessionResult(SessionResult.RESULT_ERROR_BAD_VALUE)
                 );
             }
-            Set<String> ids = favoriteIds();
+            // An explicit car action reads the current set (small) rather
+            // than the published one, and mutates a copy: published sets
+            // are immutable.
+            Set<String> ids = new HashSet<>(readFavoritesState().ids);
             boolean nowFavorite;
             if (ids.contains(favoriteId)) {
                 ids.remove(favoriteId);
@@ -790,8 +884,9 @@ public class PodmixPlaybackService extends MediaLibraryService {
                 }
                 return Futures.immediateFuture(LibraryResult.ofItemList(items, params));
             }
-            List<LibraryEntry> library = libraryEntries();
-            LibraryEntry episode = episodeContainerFor(parentId, library);
+            LibrarySnapshot snapshot = currentLibrarySnapshot();
+            List<LibraryEntry> library = snapshot.entries;
+            LibraryEntry episode = episodeContainerFor(parentId, snapshot);
             if (episode != null) {
                 return Futures.immediateFuture(LibraryResult.ofItemList(
                     pagedItems(episodePlaybackChoices(episode, library), page, pageSize), params
@@ -870,9 +965,10 @@ public class PodmixPlaybackService extends MediaLibraryService {
                     return Futures.immediateFuture(LibraryResult.ofItem(item, null));
                 }
             }
-            for (LibraryEntry episode : libraryEntries()) {
+            List<LibraryEntry> library = libraryEntries();
+            for (LibraryEntry episode : library) {
                 if (!episode.item.mediaId.startsWith("episode::")) continue;
-                for (MediaItem choice : episodePlaybackChoices(episode, libraryEntries())) {
+                for (MediaItem choice : episodePlaybackChoices(episode, library)) {
                     if (mediaId.equals(choice.mediaId)) {
                         return Futures.immediateFuture(LibraryResult.ofItem(choice, null));
                     }
@@ -901,14 +997,15 @@ public class PodmixPlaybackService extends MediaLibraryService {
             // of one full episode: no current track name, no Next button and
             // no track favorite. Keep episode containers on the library path
             // so they can be expanded into their track queue below.
-            List<LibraryEntry> library = libraryEntries();
+            LibrarySnapshot snapshot = currentLibrarySnapshot();
+            List<LibraryEntry> library = snapshot.entries;
             MediaItem requestedContinuousItem = mediaItems.get(Math.max(0, Math.min(
                 startIndex == C.INDEX_UNSET ? 0 : startIndex,
                 mediaItems.size() - 1
             )));
             Bundle continuousExtras = requestedContinuousItem.mediaMetadata.extras;
             if (continuousExtras != null && continuousExtras.getBoolean("podmixContinuousEpisode", false)) {
-                LibraryEntry episode = episodeContainerFor(requestedContinuousItem.mediaId, library);
+                LibraryEntry episode = episodeContainerFor(requestedContinuousItem.mediaId, snapshot);
                 completionCandidateEpisodeId = episode == null
                     ? requestedContinuousItem.mediaId
                     : episode.item.mediaId.substring("episode::".length());
@@ -917,7 +1014,7 @@ public class PodmixPlaybackService extends MediaLibraryService {
                 );
             }
             boolean requestsEpisodeContainer = mediaItems.stream()
-                .anyMatch(item -> episodeContainerFor(item.mediaId, library) != null);
+                .anyMatch(item -> episodeContainerFor(item.mediaId, snapshot) != null);
             boolean requestsLiveRadio = mediaItems.stream().anyMatch(PodmixPlaybackService::isLiveRadioItem);
             if (!requestsEpisodeContainer
                 && mediaItems.stream().allMatch(item -> item.localConfiguration != null)) {
@@ -951,10 +1048,16 @@ public class PodmixPlaybackService extends MediaLibraryService {
             }
 
             EpisodePlaybackChoice playbackChoice = episodePlaybackChoiceFor(
-                requested.mediaId, library
+                requested.mediaId, snapshot
             );
             if (playbackChoice != null) {
                 completionCandidateEpisodeId = playbackChoice.episodeId;
+                // "Lire depuis le début" is explicit here, unlike a player
+                // that merely starts buffering at zero: date a zero resume
+                // now, so an early pause keeps the beginning.
+                if (!playbackChoice.resume) {
+                    resetNativeResume(PodmixPlaybackService.this, playbackChoice.episodeId);
+                }
                 long positionMs = playbackChoice.resume
                     ? getResumePosition(playbackChoice.episodeId)
                     : 0;
@@ -977,7 +1080,7 @@ public class PodmixPlaybackService extends MediaLibraryService {
             // episode container before deciding whether to keep its one-item
             // queue.
             if (selected == null) {
-                selected = episodeContainerFor(requested.mediaId, library);
+                selected = episodeContainerFor(requested.mediaId, snapshot);
             }
 
             if (selected != null && "radio".equals(selected.kind)) {
@@ -1006,7 +1109,7 @@ public class PodmixPlaybackService extends MediaLibraryService {
             // Selecting a song in Android Auto starts the full episode at the
             // song timestamp. The underlying item stays continuous, while the
             // session publishes that song's metadata and Previous/Next seeks.
-            LibraryEntry selectedEpisode = episodeContainerFor(selected.parentId, library);
+            LibraryEntry selectedEpisode = episodeContainerFor(selected.parentId, snapshot);
             if (selectedEpisode != null) {
                 completionCandidateEpisodeId = selectedEpisode.item.mediaId.substring("episode::".length());
                 return Futures.immediateFuture(new MediaItemsWithStartPosition(
@@ -1094,16 +1197,16 @@ public class PodmixPlaybackService extends MediaLibraryService {
     }
 
     @Nullable
-    private LibraryEntry episodeContainerFor(String mediaId, List<LibraryEntry> library) {
+    private LibraryEntry episodeContainerFor(String mediaId, LibrarySnapshot snapshot) {
         if (mediaId == null || mediaId.isBlank()) return null;
-        LibraryEntry direct = cachedEntriesByMediaId.get(mediaId);
+        LibraryEntry direct = snapshot.entriesByMediaId.get(mediaId);
         if (direct != null && direct.item.mediaId.startsWith("episode::")
             && Boolean.TRUE.equals(direct.item.mediaMetadata.isBrowsable)) return direct;
         // Native playback resumption keeps a resume:: media ID while the
         // browsable library stores the same episode under episode::.
         String episodeId = plainEpisodeId(mediaId);
         if (episodeId.isBlank()) return null;
-        LibraryEntry raw = cachedEntriesByMediaId.get("episode::" + episodeId);
+        LibraryEntry raw = snapshot.entriesByMediaId.get("episode::" + episodeId);
         return raw != null && Boolean.TRUE.equals(raw.item.mediaMetadata.isBrowsable) ? raw : null;
     }
 
@@ -1166,14 +1269,14 @@ public class PodmixPlaybackService extends MediaLibraryService {
     @Nullable
     private EpisodePlaybackChoice episodePlaybackChoiceFor(
         String mediaId,
-        List<LibraryEntry> library
+        LibrarySnapshot snapshot
     ) {
         boolean resume = mediaId != null && mediaId.startsWith(EPISODE_RESUME_PREFIX);
         boolean start = mediaId != null && mediaId.startsWith(EPISODE_START_PREFIX);
         if (!resume && !start) return null;
         String episodeId = mediaId.substring((resume
             ? EPISODE_RESUME_PREFIX : EPISODE_START_PREFIX).length());
-        LibraryEntry episode = episodeContainerFor(episodeId, library);
+        LibraryEntry episode = episodeContainerFor(episodeId, snapshot);
         return episode == null ? null : new EpisodePlaybackChoice(episode, episodeId, resume);
     }
 
@@ -1207,20 +1310,123 @@ public class PodmixPlaybackService extends MediaLibraryService {
         return null;
     }
 
+    /**
+     * Last published library. Never parses, never writes and never blocks:
+     * when the persisted library or favorites have moved on, a background
+     * rebuild is requested and the current snapshot is served meanwhile.
+     * That is what the 750 ms track-title timer and every Media3 callback
+     * use, so neither can trigger a multi-megabyte parse on the main thread
+     * any more.
+     */
     private List<LibraryEntry> libraryEntries() {
-        long currentVersion = getSharedPreferences("podmix-library", MODE_PRIVATE).getLong("version", 0);
-        
-        // Retourne le cache si valide et version inchangée
-        // La version persistée est l'autorité d'invalidation. Un TTL court
-        // reparsait inutilement plusieurs mégaoctets toutes les cinq secondes.
-        if (cachedLibraryEntries != null && currentVersion == cachedLibraryVersion) {
-            return cachedLibraryEntries;
+        return currentLibrarySnapshot().entries;
+    }
+
+    private LibrarySnapshot currentLibrarySnapshot() {
+        LibrarySnapshot current = librarySnapshot.get();
+        if (!current.loaded
+            || !current.libraryKey.equals(currentLibraryKey())
+            || current.favoritesVersion != favoritesVersion()) {
+            requestLibraryRebuild();
         }
-        
+        return current;
+    }
+
+    private void requestLibraryRebuild() {
+        try {
+            libraryRebuilds.request();
+        } catch (RejectedExecutionException ignored) {
+            // The service is being destroyed; there is nothing to publish to.
+        }
+    }
+
+    /**
+     * Identity of the persisted library. A commit stores the SHA-256 of the
+     * file it wrote, so re-committing the same library is recognised as no
+     * change at all; libraries written by older releases only have a
+     * version.
+     */
+    static String libraryKey(@Nullable String signature, long version) {
+        return signature == null || signature.isBlank()
+            ? "version:" + version
+            : "signature:" + signature;
+    }
+
+    private String currentLibraryKey() {
+        SharedPreferences preferences = getSharedPreferences("podmix-library", MODE_PRIVATE);
+        return libraryKey(preferences.getString("signature", ""), preferences.getLong("version", 0));
+    }
+
+    private long favoritesVersion() {
+        return getSharedPreferences("podmix-favorites", Context.MODE_PRIVATE).getLong("version", 0);
+    }
+
+    /**
+     * Background thread only. Re-reads the current identities first, so a
+     * coalesced burst of invalidations, an unchanged library or unchanged
+     * favorites cost no parse at all.
+     *
+     * The completed episodes are part of the identity on purpose: their
+     * "✓ Lu" marker is baked into the titles, so finishing an episode does
+     * need a rebuild. It is one coalesced background parse, where the old
+     * code reparsed on the main thread for every invalidation.
+     */
+    private void rebuildLibraryIfChanged() {
+        try {
+            LibrarySnapshot current = librarySnapshot.get();
+            String libraryKey = currentLibraryKey();
+            FavoritesState favorites = readFavoritesState();
+            Set<String> completed = readCompletedEpisodeIds();
+            if (current.loaded
+                && current.libraryKey.equals(libraryKey)
+                && current.completedEpisodeIds.equals(completed)) {
+                if (current.favoritesVersion == favorites.version) return;
+                // Favorites only: the parsed entries are reused as they are
+                // and just the "Favoris" aliases and indexes are rebuilt.
+                // The library JSON is not read again.
+                publishLibrarySnapshot(buildLibrarySnapshot(
+                    current.baseEntries, libraryKey, completed, favorites));
+                return;
+            }
+            // The published snapshot stays readable by Android Auto while
+            // this runs; nothing else here keeps a reference to it, so the
+            // old entries become garbage as soon as the new snapshot is
+            // swapped in.
+            current = null;
+            List<LibraryEntry> baseEntries = parseLibraryEntries(completed);
+            publishLibrarySnapshot(buildLibrarySnapshot(
+                baseEntries, libraryKey, completed, favorites));
+        } catch (RuntimeException error) {
+            // Keep serving the last published snapshot. The next
+            // invalidation (or the next read that sees a different
+            // identity) tries again.
+            Log.w("PodmixService", "Android Auto library rebuild failed", error);
+        }
+    }
+
+    private Set<String> readCompletedEpisodeIds() {
+        Set<String> completed = new HashSet<>();
+        for (Map.Entry<String, ?> entry : getSharedPreferences(
+                COMPLETED_EPISODES_PREFERENCES, MODE_PRIVATE).getAll().entrySet()) {
+            if (Boolean.TRUE.equals(entry.getValue())) completed.add(entry.getKey());
+        }
+        return Collections.unmodifiableSet(completed);
+    }
+
+    /** Background thread only: reads and parses the persisted library. */
+    private List<LibraryEntry> parseLibraryEntries(Set<String> completedEpisodeIds) {
         List<LibraryEntry> items = new ArrayList<>();
+        // One content URI per distinct cover, and no preferences write per
+        // entry: unknown covers are recorded once, below.
+        Map<String, Uri> artworkUris = new HashMap<>();
         String raw = readPersistedLibrary();
+        if (raw == null) raw = "[]";
+        int rawChars = raw.length();
         try {
             JSONArray array = new JSONArray(raw);
+            // The parsed tree holds its own strings; let the multi-megabyte
+            // source go before building thousands of MediaItems.
+            raw = null;
             for (int index = 0; index < array.length(); index++) {
                 JSONObject source = array.getJSONObject(index);
                 String id = source.optString("id", "");
@@ -1230,13 +1436,17 @@ public class PodmixPlaybackService extends MediaLibraryService {
                 boolean playable = source.optBoolean("playable", !url.isBlank());
                 if (id.isBlank() || (!browsable && url.isBlank())) continue;
                 String artworkUrl = source.optString("artworkUrl", "");
+                if (!artworkUris.containsKey(artworkUrl)) {
+                    artworkUris.put(artworkUrl, ArtworkProvider.uriFor(this, artworkUrl));
+                }
                 // Android Auto renders MediaMetadata as plain text. Some catalogues
                 // legitimately provide HTML entities (for example "Above &amp;
                 // Beyond"), which the WebView normally decodes but Android Auto
                 // would otherwise display verbatim.
                 String title = decodeHtmlEntities(source.optString("title", "Podmix"));
                 String artist = decodeHtmlEntities(source.optString("artist", ""));
-                if (isNativeCompletedEpisode(id)) {
+                if (id.startsWith("episode::")
+                    && completedEpisodeIds.contains(id.substring("episode::".length()))) {
                     if (!title.contains("✓ Lu")) title += " · ✓ Lu";
                     if (!artist.contains("✓ Lu")) artist = "✓ Lu · " + artist;
                 }
@@ -1252,7 +1462,7 @@ public class PodmixPlaybackService extends MediaLibraryService {
                     .setMediaMetadata(new MediaMetadata.Builder()
                         .setTitle(title)
                         .setArtist(artist)
-                        .setArtworkUri(ArtworkProvider.register(this, artworkUrl))
+                        .setArtworkUri(artworkUris.get(artworkUrl))
                         .setExtras(metadataExtras)
                         .setIsBrowsable(browsable)
                         .setIsPlayable(playable)
@@ -1282,6 +1492,10 @@ public class PodmixPlaybackService extends MediaLibraryService {
         } catch (Exception ignored) {
             // Une bibliothèque corrompue reste simplement vide.
         }
+        // Covers of a library written before they were recorded at sync time
+        // still have to be resolvable by the provider. One write for every
+        // unknown cover, none when they are all known.
+        ArtworkProvider.registerAll(this, artworkUris.keySet());
         int sourceCount = 0;
         int episodeCount = 0;
         int trackCount = 0;
@@ -1294,17 +1508,31 @@ public class PodmixPlaybackService extends MediaLibraryService {
             "PodmixService",
             "Android Auto library loaded: " + items.size() + " items ("
                 + sourceCount + " sources, " + episodeCount + " episodes, "
-                + trackCount + " tracks), " + raw.getBytes(StandardCharsets.UTF_8).length + " bytes"
+                + trackCount + " tracks), " + rawChars + " chars"
         );
-        Set<String> favorites = favoriteIds();
-        List<LibraryEntry> aliases = new ArrayList<>();
-        for (LibraryEntry entry : items) {
+        return Collections.unmodifiableList(items);
+    }
+
+    /**
+     * Immutable snapshot: parsed entries plus the "Favoris" aliases of the
+     * current favorites, and the indexes the callbacks look things up in.
+     * Everything a reader can reach is unmodifiable, so a snapshot can be
+     * served while the next one is being built.
+     */
+    private LibrarySnapshot buildLibrarySnapshot(
+        List<LibraryEntry> baseEntries,
+        String libraryKey,
+        Set<String> completedEpisodeIds,
+        FavoritesState favorites
+    ) {
+        List<LibraryEntry> entries = new ArrayList<>(baseEntries);
+        for (LibraryEntry entry : baseEntries) {
             if (!entry.playable
                 || entry.favoriteId.isBlank()
-                || !favorites.contains(entry.favoriteId)) {
+                || !favorites.ids.contains(entry.favoriteId)) {
                 continue;
             }
-            aliases.add(new LibraryEntry(
+            entries.add(new LibraryEntry(
                 entry.item.buildUpon()
                     .setMediaId(FAVORITE_PREFIX + entry.favoriteId)
                     .build(),
@@ -1315,32 +1543,85 @@ public class PodmixPlaybackService extends MediaLibraryService {
                 entry.kind
             ));
         }
-        items.addAll(aliases);
-        
-        // Met en cache les données parsées
-        cachedLibraryEntries = items;
-        cachedEntriesByMediaId.clear();
-        cachedTracksByEpisodeId.clear();
-        for (LibraryEntry entry : items) {
-            cachedEntriesByMediaId.put(entry.item.mediaId, entry);
+        Map<String, LibraryEntry> entriesByMediaId = new HashMap<>();
+        Map<String, List<LibraryEntry>> tracksByEpisodeId = new HashMap<>();
+        for (LibraryEntry entry : entries) {
+            entriesByMediaId.put(entry.item.mediaId, entry);
             if (entry.parentId.startsWith("episode::") && entry.playable) {
-                cachedTracksByEpisodeId
+                tracksByEpisodeId
                     .computeIfAbsent(entry.parentId, ignored -> new ArrayList<>())
                     .add(entry);
             }
         }
-        cachedFavoriteIds = null; // Invalide le cache des favoris car ils dépendent de la bibliothèque
-        cachedResumeItems = null; // Invalide le cache de reprise
-        cachedLibraryVersion = currentVersion;
-        
-        return items;
+        tracksByEpisodeId.replaceAll(
+            (episodeId, tracks) -> Collections.unmodifiableList(tracks));
+        return new LibrarySnapshot(
+            true,
+            libraryKey,
+            favorites.version,
+            completedEpisodeIds,
+            baseEntries,
+            Collections.unmodifiableList(entries),
+            Collections.unmodifiableMap(entriesByMediaId),
+            Collections.unmodifiableMap(tracksByEpisodeId),
+            favorites.ids
+        );
     }
 
-    private boolean isNativeCompletedEpisode(String mediaId) {
-        if (mediaId == null || !mediaId.startsWith("episode::")) return false;
-        String episodeId = mediaId.substring("episode::".length());
-        return getSharedPreferences(COMPLETED_EPISODES_PREFERENCES, MODE_PRIVATE)
-            .getBoolean(episodeId, false);
+    private void publishLibrarySnapshot(LibrarySnapshot snapshot) {
+        // Counts are worked out here, on the background thread; only the
+        // notifications themselves go back to the main thread.
+        Map<String, Integer> childCounts = new HashMap<>();
+        int podcastSources = 0;
+        int showSources = 0;
+        int radioSources = 0;
+        int djSets = 0;
+        for (LibraryEntry entry : snapshot.entries) {
+            childCounts.put(entry.parentId, childCounts.getOrDefault(entry.parentId, 0) + 1);
+            if (ROOT_ID.equals(entry.parentId)) {
+                if ("podcast".equals(entry.kind)) podcastSources++;
+                else if ("show".equals(entry.kind)) showSources++;
+                else if ("radio".equals(entry.kind)) radioSources++;
+            }
+            if ("dj".equals(entry.kind)
+                && entry.item.mediaId.startsWith("episode::")
+                && entry.parentId.startsWith("source::")) {
+                djSets++;
+            }
+        }
+        int rootCollectionCount = 0;
+        if (hasFavoriteEntries(snapshot.entries)) rootCollectionCount++;
+        if (hasSourceKind(snapshot.entries, "podcast") || hasSourceKind(snapshot.entries, "show")) rootCollectionCount++;
+        if (hasSourceKind(snapshot.entries, "dj")) rootCollectionCount++;
+        if (hasSourceKind(snapshot.entries, "radio")) rootCollectionCount++;
+        final int rootCount = rootCollectionCount;
+        final int podcasts = podcastSources;
+        final int shows = showSources;
+        final int radios = radioSources;
+        final int djSetCount = djSets;
+
+        // One atomic swap: a reader sees the whole old library or the whole
+        // new one, never a list from one and indexes from the other.
+        librarySnapshot.set(snapshot);
+        trackHandler.post(() -> {
+            cachedResumeItems = null;
+            cachedResumeVersion = 0;
+            if (mediaSession != null) {
+                mediaSession.notifyChildrenChanged(ROOT_ID, rootCount, null);
+                mediaSession.notifyChildrenChanged(PODCASTS_ID, podcasts, null);
+                mediaSession.notifyChildrenChanged(SHOWS_ID, shows, null);
+                mediaSession.notifyChildrenChanged(FAVORITES_ID, childCounts.getOrDefault(FAVORITES_ID, 0), null);
+                mediaSession.notifyChildrenChanged(DJ_SETS_ID, djSetCount, null);
+                mediaSession.notifyChildrenChanged(RADIOS_ID, radios, null);
+                for (Map.Entry<String, Integer> child : childCounts.entrySet()) {
+                    if (!ROOT_ID.equals(child.getKey())) {
+                        mediaSession.notifyChildrenChanged(child.getKey(), child.getValue(), null);
+                    }
+                }
+            }
+            // Track title and heart may both come from the new snapshot.
+            refreshTrackPresentation();
+        });
     }
 
     private void markCurrentEpisodeCompleted() {
@@ -1395,20 +1676,33 @@ public class PodmixPlaybackService extends MediaLibraryService {
         return null;
     }
 
+    /**
+     * Favorites as last read or saved, without parsing anything. This is
+     * what the 750 ms timer reaches through the heart layout; a version that
+     * moved on requests a background rebuild, which republishes and
+     * refreshes the layout.
+     */
     private Set<String> favoriteIds() {
-        long currentVersion = getSharedPreferences("podmix-favorites", Context.MODE_PRIVATE).getLong("version", 0);
-        
-        // Retourne le cache si valide et version inchangée
-        if (cachedFavoriteIds != null && currentVersion == cachedFavoritesVersion) {
-            return cachedFavoriteIds;
+        FavoritesState state = favoritesState;
+        if (state == null) {
+            requestLibraryRebuild();
+            return librarySnapshot.get().favoriteIds;
         }
-        
+        if (state.version != favoritesVersion()) requestLibraryRebuild();
+        return state.ids;
+    }
+
+    /** Current persisted favorites, parsed only when their version changed. */
+    private FavoritesState readFavoritesState() {
+        SharedPreferences preferences =
+            getSharedPreferences("podmix-favorites", Context.MODE_PRIVATE);
+        long currentVersion = preferences.getLong("version", 0);
+        FavoritesState state = favoritesState;
+        if (state != null && state.version == currentVersion) return state;
+
         Set<String> result = new HashSet<>();
-        String raw = getSharedPreferences(
-            "podmix-favorites", Context.MODE_PRIVATE
-        ).getString("trackIds", "[]");
         try {
-            JSONArray ids = new JSONArray(raw);
+            JSONArray ids = new JSONArray(preferences.getString("trackIds", "[]"));
             for (int index = 0; index < ids.length(); index++) {
                 String id = ids.optString(index, "");
                 if (!id.isBlank()) result.add(id);
@@ -1416,29 +1710,31 @@ public class PodmixPlaybackService extends MediaLibraryService {
         } catch (Exception ignored) {
             // Des favoris corrompus repartent d'une liste vide.
         }
-        
-        cachedFavoriteIds = result;
-        cachedFavoritesVersion = currentVersion;
-        return result;
+        state = new FavoritesState(currentVersion, Collections.unmodifiableSet(result));
+        favoritesState = state;
+        return state;
     }
 
     private void saveFavoriteIds(Set<String> ids) {
         JSONArray array = new JSONArray();
         for (String id : ids) array.put(id);
-        getSharedPreferences("podmix-favorites", Context.MODE_PRIVATE)
+        SharedPreferences preferences =
+            getSharedPreferences("podmix-favorites", Context.MODE_PRIVATE);
+        // One version, used for both the preferences and the state kept in
+        // memory (they used to be two different currentTimeMillis() calls),
+        // and always ahead of the previous one.
+        long version = Math.max(System.currentTimeMillis(), preferences.getLong("version", 0) + 1);
+        preferences
             .edit()
             .putString("trackIds", array.toString())
             .putBoolean("initialized", true)
-            .putLong("version", System.currentTimeMillis())
+            .putLong("version", version)
             .apply();
-        
-        // Invalide les caches après modification
-        cachedFavoriteIds = ids;
-        cachedFavoritesVersion = System.currentTimeMillis();
-        cachedLibraryEntries = null;
-        cachedResumeItems = null;
-        cachedLibraryVersion = 0;
-        cachedResumeVersion = 0;
+        favoritesState = new FavoritesState(
+            version, Collections.unmodifiableSet(new HashSet<>(ids)));
+        // Only the "Favoris" aliases are stale: the background rebuild
+        // reuses the parsed library instead of reading its JSON again.
+        requestLibraryRebuild();
     }
 
     private void updateFavoriteLayout(@Nullable String favoriteId) {
@@ -1475,10 +1771,10 @@ public class PodmixPlaybackService extends MediaLibraryService {
     private TrackPresentation currentTrackPresentation() {
         if (player == null || player.getCurrentMediaItem() == null) return null;
         String currentId = player.getCurrentMediaItem().mediaId;
-        List<LibraryEntry> library = libraryEntries();
+        LibrarySnapshot snapshot = currentLibrarySnapshot();
 
         // A regular in-app track queue already uses its own track media id.
-        LibraryEntry direct = cachedEntriesByMediaId.get(currentId);
+        LibraryEntry direct = snapshot.entriesByMediaId.get(currentId);
         if (direct != null && !direct.favoriteId.isBlank()) {
             return new TrackPresentation(direct.item, direct.favoriteId);
         }
@@ -1486,11 +1782,11 @@ public class PodmixPlaybackService extends MediaLibraryService {
         // A resumed episode is a single media item. Locate its browsable
         // Android Auto counterpart, then select the child whose timestamp is
         // immediately before the absolute player position.
-        LibraryEntry episode = episodeContainerFor(currentId, library);
+        LibraryEntry episode = episodeContainerFor(currentId, snapshot);
         if (episode == null) return null;
         LibraryEntry selected = null;
         long positionMs = Math.max(0, player.getCurrentPosition());
-        List<LibraryEntry> episodeTracks = cachedTracksByEpisodeId.getOrDefault(episode.item.mediaId, List.of());
+        List<LibraryEntry> episodeTracks = snapshot.tracksByEpisodeId.getOrDefault(episode.item.mediaId, List.of());
         for (LibraryEntry entry : episodeTracks) {
             long startMs = entry.item.clippingConfiguration.startPositionMs;
             if (startMs <= positionMs) selected = entry;
@@ -1527,10 +1823,10 @@ public class PodmixPlaybackService extends MediaLibraryService {
     private boolean moveByTrack(int direction) {
         if (player == null || player.getCurrentMediaItem() == null) return false;
         String currentId = player.getCurrentMediaItem().mediaId;
-        List<LibraryEntry> library = libraryEntries();
-        LibraryEntry episode = episodeContainerFor(currentId, library);
+        LibrarySnapshot snapshot = currentLibrarySnapshot();
+        LibraryEntry episode = episodeContainerFor(currentId, snapshot);
         if (episode == null) return false;
-        List<LibraryEntry> tracks = cachedTracksByEpisodeId.getOrDefault(episode.item.mediaId, List.of());
+        List<LibraryEntry> tracks = snapshot.tracksByEpisodeId.getOrDefault(episode.item.mediaId, List.of());
         if (tracks.size() < 2) return false;
         long positionMs = Math.max(0, player.getCurrentPosition());
         int index = 0;
@@ -1562,9 +1858,10 @@ public class PodmixPlaybackService extends MediaLibraryService {
 
     private boolean canMoveByTrack(int direction) {
         if (player == null || player.getCurrentMediaItem() == null) return false;
-        LibraryEntry episode = episodeContainerFor(player.getCurrentMediaItem().mediaId, libraryEntries());
+        LibrarySnapshot snapshot = currentLibrarySnapshot();
+        LibraryEntry episode = episodeContainerFor(player.getCurrentMediaItem().mediaId, snapshot);
         if (episode == null) return false;
-        List<LibraryEntry> tracks = cachedTracksByEpisodeId.getOrDefault(episode.item.mediaId, List.of());
+        List<LibraryEntry> tracks = snapshot.tracksByEpisodeId.getOrDefault(episode.item.mediaId, List.of());
         if (tracks.size() < 2) return false;
         long positionMs = Math.max(0, player.getCurrentPosition());
         int index = 0;
@@ -1790,10 +2087,10 @@ public class PodmixPlaybackService extends MediaLibraryService {
 
     @Nullable
     private TrackState buildCurrentTrackState(String mediaId, long positionMs, long durationMs) {
-        List<LibraryEntry> library = libraryEntries();
-        LibraryEntry episode = episodeContainerFor(mediaId, library);
+        LibrarySnapshot snapshot = currentLibrarySnapshot();
+        LibraryEntry episode = episodeContainerFor(mediaId, snapshot);
         if (episode == null) return null;
-        List<LibraryEntry> tracks = cachedTracksByEpisodeId.getOrDefault(episode.item.mediaId, List.of());
+        List<LibraryEntry> tracks = snapshot.tracksByEpisodeId.getOrDefault(episode.item.mediaId, List.of());
         if (tracks.isEmpty()) return null;
         int index = 0;
         for (int candidate = 0; candidate < tracks.size(); candidate++) {
@@ -1862,6 +2159,69 @@ public class PodmixPlaybackService extends MediaLibraryService {
         }
     }
 
+    /** Favorites at one persisted version; the set is immutable. */
+    private static final class FavoritesState {
+        final long version;
+        final Set<String> ids;
+
+        FavoritesState(long version, Set<String> ids) {
+            this.version = version;
+            this.ids = ids;
+        }
+    }
+
+    /**
+     * One published library. Every collection is unmodifiable and the
+     * indexes belong to the same entries, so readers on any thread always
+     * see a consistent library without locking.
+     */
+    private static final class LibrarySnapshot {
+        static final LibrarySnapshot EMPTY = new LibrarySnapshot(
+            false,
+            "",
+            -1,
+            Collections.emptySet(),
+            Collections.emptyList(),
+            Collections.emptyList(),
+            Collections.emptyMap(),
+            Collections.emptyMap(),
+            Collections.emptySet()
+        );
+
+        final boolean loaded;
+        final String libraryKey;
+        final long favoritesVersion;
+        final Set<String> completedEpisodeIds;
+        /** Parsed entries, without the "Favoris" aliases. */
+        final List<LibraryEntry> baseEntries;
+        final List<LibraryEntry> entries;
+        final Map<String, LibraryEntry> entriesByMediaId;
+        final Map<String, List<LibraryEntry>> tracksByEpisodeId;
+        final Set<String> favoriteIds;
+
+        LibrarySnapshot(
+            boolean loaded,
+            String libraryKey,
+            long favoritesVersion,
+            Set<String> completedEpisodeIds,
+            List<LibraryEntry> baseEntries,
+            List<LibraryEntry> entries,
+            Map<String, LibraryEntry> entriesByMediaId,
+            Map<String, List<LibraryEntry>> tracksByEpisodeId,
+            Set<String> favoriteIds
+        ) {
+            this.loaded = loaded;
+            this.libraryKey = libraryKey;
+            this.favoritesVersion = favoritesVersion;
+            this.completedEpisodeIds = completedEpisodeIds;
+            this.baseEntries = baseEntries;
+            this.entries = entries;
+            this.entriesByMediaId = entriesByMediaId;
+            this.tracksByEpisodeId = tracksByEpisodeId;
+            this.favoriteIds = favoriteIds;
+        }
+    }
+
     private static final class EpisodePlaybackChoice {
         final LibraryEntry episode;
         final String episodeId;
@@ -1874,40 +2234,17 @@ public class PodmixPlaybackService extends MediaLibraryService {
         }
     }
 
-    // Called by the Capacitor plugin after an atomic library commit.  Refresh
-    // both the in-memory snapshot and every Android Auto browse node so the car
-    // never keeps a formerly truncated source or an empty episode folder.
+    // Called by the Capacitor plugin after an atomic library commit, after a
+    // favorites change, and when an episode finishes. It only requests a
+    // rebuild: the single background thread decides whether anything really
+    // changed, rebuilds at most once for a whole burst (plus one following
+    // run if the data moved again meanwhile), publishes the new snapshot and
+    // then notifies every Android Auto browse node on the main thread, so
+    // the car never keeps a formerly truncated source or an empty episode
+    // folder. Nothing is parsed here, on whatever thread called this.
     public static void invalidateCache() {
         PodmixPlaybackService service = activeService.get();
-        if (service == null) return;
-        service.trackHandler.post(() -> {
-            service.cachedLibraryEntries = null;
-            service.cachedResumeItems = null;
-            service.cachedLibraryVersion = 0;
-            service.cachedResumeVersion = 0;
-            if (service.mediaSession == null) return;
-            List<LibraryEntry> entries = service.libraryEntries();
-            Map<String, Integer> childCounts = new HashMap<>();
-            for (LibraryEntry entry : entries) {
-                childCounts.put(entry.parentId, childCounts.getOrDefault(entry.parentId, 0) + 1);
-            }
-            int rootCollectionCount = 0;
-            if (hasFavoriteEntries(entries)) rootCollectionCount++;
-            if (service.hasSourceKind(entries, "podcast") || service.hasSourceKind(entries, "show")) rootCollectionCount++;
-            if (service.hasSourceKind(entries, "dj")) rootCollectionCount++;
-            if (service.hasSourceKind(entries, "radio")) rootCollectionCount++;
-            service.mediaSession.notifyChildrenChanged(ROOT_ID, rootCollectionCount, null);
-            service.mediaSession.notifyChildrenChanged(PODCASTS_ID, service.sourcesByKind("podcast").size(), null);
-            service.mediaSession.notifyChildrenChanged(SHOWS_ID, service.sourcesByKind("show").size(), null);
-            service.mediaSession.notifyChildrenChanged(FAVORITES_ID, childCounts.getOrDefault(FAVORITES_ID, 0), null);
-            service.mediaSession.notifyChildrenChanged(DJ_SETS_ID, service.djSetItems().size(), null);
-            service.mediaSession.notifyChildrenChanged(RADIOS_ID, service.sourcesByKind("radio").size(), null);
-            for (Map.Entry<String, Integer> child : childCounts.entrySet()) {
-                if (!ROOT_ID.equals(child.getKey())) {
-                    service.mediaSession.notifyChildrenChanged(child.getKey(), child.getValue(), null);
-                }
-            }
-        });
+        if (service != null) service.requestLibraryRebuild();
     }
 
     // A resume update is frequent and independent from the full browse tree.
@@ -1941,6 +2278,8 @@ public class PodmixPlaybackService extends MediaLibraryService {
     public void onDestroy() {
         trackHandler.removeCallbacks(trackPresentationUpdater);
         trackHandler.removeCallbacks(playbackHealthMonitor);
+        trackHandler.removeCallbacks(nativeResumeSaver);
+        libraryExecutor.shutdownNow();
         cancelPendingRecovery();
         if (connectivityManager != null && networkCallback != null) {
             try {

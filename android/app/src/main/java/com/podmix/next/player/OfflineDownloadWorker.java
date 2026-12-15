@@ -90,11 +90,18 @@ public final class OfflineDownloadWorker extends Worker {
                 downloadUrl = url;
             }
         }
-        try (Response response = HTTP_CLIENT.newCall(new Request.Builder()
+        Request.Builder request = new Request.Builder()
             .url(downloadUrl)
             .header("User-Agent", extractedOnDevice ? USER_AGENT : "Podmix/1.0 Android")
-            .header("Accept", "audio/*,*/*;q=0.8")
-            .build()).execute()) {
+            .header("Accept", "audio/*,*/*;q=0.8");
+        // The relay fallback can be the protected PodMix API stream, while
+        // an extracted or RSS URL is a third party. Only a URL of the
+        // configured API gets the token, and OkHttp drops Authorization by
+        // itself if a redirect changes host.
+        String authorization = ApiCredentialStore.load(getApplicationContext())
+            .authorizationFor(downloadUrl);
+        if (authorization != null) request.header("Authorization", authorization);
+        try (Response response = HTTP_CLIENT.newCall(request.build()).execute()) {
             if (!response.isSuccessful()) throw new HttpStatusException(response.code());
             ResponseBody body = response.body();
             if (body == null) throw new IOException("Réponse audio vide");

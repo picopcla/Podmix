@@ -5,7 +5,7 @@ import { Capacitor } from '@capacitor/core'
 import { Share } from '@capacitor/share'
 import { AudioLines, Cast, Check, ChevronDown, ChevronRight, Clock3, CloudUpload, Command, Disc3, Download, ExternalLink, Gauge, Heart, Library, ListMusic, LoaderCircle, Mic2, MoreHorizontal, Pause, Play, Plus, Radio, Repeat, RotateCcw, Search, Settings2, Share2, SkipBack, SkipForward, Sparkles, Speaker, SquarePlay, Trash2, WandSparkles, Wifi } from 'lucide-react'
 import WaveSurfer from 'wavesurfer.js'
-import { alignTracklist, cancelDetectionJob, claimWebTimestampJob, completeWebTimestampJob, createBoseCastSession, createEpisodeAnalysisJob, createSharePage, discover1001Tracklist, discoverTracklist, failWebTimestampJob, findDetectionJob, findTrackArtwork, findTrackLinks, getApiUrl, getDetectionJob, importRssFeed, liveSetStreamUrl, observeDetectionJob, resolveLiveSet, resolveLiveSetTracklist, searchDjSets, searchLiveSets, searchPodcasts, searchRadios, searchTracklistCandidates, setApiUrl, testApi, validateCatalogTrack } from './api'
+import { alignTracklist, cancelDetectionJob, claimWebTimestampJob, completeWebTimestampJob, createBoseCastSession, createEpisodeAnalysisJob, createSharePage, discover1001Tracklist, discoverTracklist, failWebTimestampJob, findDetectionJob, findTrackArtwork, findTrackLinks, getApiToken, getApiUrl, getDetectionJob, importRssFeed, liveSetStreamUrl, observeDetectionJob, resolveLiveSet, resolveLiveSetTracklist, searchDjSets, searchLiveSets, searchPodcasts, searchRadios, refreshRssFeed, searchTracklistCandidates, setApiToken, setApiUrl, testApi, validateCatalogTrack } from './api'
 import type { CatalogSource, DetectionJob, Episode, LiveSetDetails, LiveSetSearchResult, OfflineEpisode, PodcastSearchResult, Track } from './domain'
 import { loadCatalog, loadOfflineEpisodes, loadSession, saveCatalog, saveOfflineEpisodes, saveSession } from './storage'
 
@@ -13,7 +13,7 @@ import { loadCatalog, loadOfflineEpisodes, loadSession, saveCatalog, saveOffline
 // YouTube play-mark while the adjacent label makes the destination explicit.
 const Youtube = SquarePlay
 import { podmixPlayer } from './nativePlayer'
-import type { BoseDevice, CastDevice, DownloadState, LibraryItem, NativeResumeRecord } from './nativePlayer'
+import type { BoseDevice, CastDevice, LibraryItem, NativeResumeRecord } from './nativePlayer'
 import { barePlaybackEpisodeId, canPersistResumeProgress, selectPlaybackResume, trackIndexAtPosition } from './playbackResume'
 import { checkForUpdate, currentVersion, downloadAndUpdate } from './updates'
 import type { UpdateManifest, UpdateProgress } from './updates'
@@ -28,6 +28,10 @@ import './App.css'
 import './identification.css'
 import { safeSetItem, useStorageFailures } from './safeStorage'
 import { durableStorageDiagnostics, readDurableItem, saveStateItem } from './durableStorage'
+import { completedDownloadsSignature, createDownloadRefresher, downloadIsActiveStatus, mergeNativeDownloads, offlineIdentitySignature, sameIdList } from './downloadSync'
+import type { DownloadCatalogEntry } from './downloadSync'
+import { ARTWORK_CONCURRENCY, artworkRequestKey, loadArtworkFailures, runBounded, saveArtworkFailures, selectArtworkRequests } from './artworkCache'
+import type { ArtworkFailures } from './artworkCache'
 
 // Bound a read before starting a transfer. This does not cancel native writes.
 async function readBeforeBoseTransfer<T>(request: Promise<T>): Promise<T> {
@@ -438,23 +442,6 @@ function trackArtwork(track: Track, episode: Episode, source: CatalogSource) {
 
 type FavoriteService = 'deezer' | 'spotify' | 'youtube'
 
-function applyNativeDownloadState(item: OfflineEpisode, state: DownloadState | undefined): OfflineEpisode {
-  if (!state || state.status === 'unknown') return item
-  // Les anciennes versions pouvaient sauvegarder « 0 % » sans requête native :
-  // on le montre comme échec relançable plutôt que de le masquer.
-  const next: OfflineEpisode = state.status === 'not_found'
-    ? { ...item, status: 'failed', localUri: undefined, bytesDownloaded: 0, totalBytes: undefined }
-    : {
-      ...item,
-      status: state.status,
-      localUri: state.status === 'completed' ? state.localUri : undefined,
-      bytesDownloaded: state.bytesDownloaded,
-      totalBytes: state.totalBytes,
-    }
-  return next.status === item.status && next.localUri === item.localUri
-    && next.bytesDownloaded === item.bytesDownloaded && next.totalBytes === item.totalBytes ? item : next
-}
-
 function ServiceLogo({ service }: { service: FavoriteService }) {
   if (service === 'spotify') {
     return <svg className="favorite-service-logo spotify-logo" viewBox="0 0 24 24" aria-hidden="true">
@@ -707,6 +694,9 @@ function App() {
 
   const [catalog, setCatalog] = useState<CatalogSource[]>(loadCatalog)
   const [cachedHomeArtwork, setCachedHomeArtwork] = useState<Record<string, string>>({})
+  const cachedArtworkUrlBySourceRef = useRef(new Map<string, string>())
+  const artworkInFlightRef = useRef(new Set<string>())
+  const artworkFailuresRef = useRef<ArtworkFailures | undefined>(undefined)
   const [linkLookupRefresh, setLinkLookupRefresh] = useState(0)
   const catalogRef = useRef(catalog)
   const nativeLibrarySignatureRef = useRef('')
@@ -850,6 +840,56 @@ function App() {
   retentionContextRef.current = retentionContext
 
   const pendingDownloadIdsRef = useRef(new Set<string>())
+  // Ce que la bibliothèque Android Auto voit (fichiers terminés) et
+  // l'identité des téléchargements, sans les octets : la progression toutes
+  // les 2 secondes ne doit reconstruire ni l'une ni la rétention.
+  const completedDownloadsKey = completedDownloadsSignature(offlineEpisodes)
+  const offlineIdentityKey = offlineIdentitySignature(offlineEpisodes)
+  const downloadRefresherRef = useRef<ReturnType<typeof createDownloadRefresher<Awaited<ReturnType<typeof podmixPlayer.listDownloads>>>> | undefined>(undefined)
+
+  /**
+   * Unique voie de lecture des téléchargements natifs : listDownloads()
+   * fait foi, les appels sont sérialisés et numérotés (une réponse dépassée
+   * est jetée), `preparing` est réconcilié comme le reste. Appelée au
+   * montage, au retour au premier plan, au retour de visibilité, par le
+   * minuteur quand un téléchargement est actif, et après un départ ou une
+   * suppression pour invalider toute liste encore en vol.
+   */
+  function refreshDownloads(): Promise<boolean> {
+    if (!podmixPlayer.isNative) return Promise.resolve(false)
+    downloadRefresherRef.current ??= createDownloadRefresher(
+      () => podmixPlayer.listDownloads(),
+      ({ downloads }) => {
+        const entries = new Map<string, DownloadCatalogEntry>()
+        for (const source of catalogRef.current) {
+          for (const episode of source.episodes) {
+            // Les DJ sets n'ont pas toujours d'URL audio directe : leur URL
+            // YouTube/SoundCloud est transformée par le relais Podmix. Ne pas
+            // les exclure, sinon l'état « hors connexion » disparaît de la
+            // liste après un redémarrage de l'application.
+            if (!episode.audioUrl && !(source.kind === 'dj' && episode.sourceUrl)) continue
+            entries.set(episode.id, {
+              id: episode.id,
+              title: episode.title,
+              artist: source.title,
+              remoteUrl: source.kind === 'dj' && episode.sourceUrl
+                ? liveSetStreamUrl(episode.sourceUrl)
+                : episode.audioUrl,
+            })
+          }
+        }
+        setOfflineEpisodes((current) => mergeNativeDownloads(current, downloads, entries, pendingDownloadIdsRef.current))
+        setNativeDownloadsRestored(true)
+      },
+    )
+    return downloadRefresherRef.current().catch((error) => {
+      // Pas d'erreur avalée : l'état affiché peut être dépassé, et la
+      // rétention du catalogue reste prudente tant que le natif n'a pas répondu.
+      console.error('État des téléchargements Android indisponible', error)
+      setDownloadMessage('État des téléchargements indisponible · nouvel essai au retour dans l’app')
+      return false
+    })
+  }
   const [showSearch, setShowSearch] = useState(false)
   const [globalQuery, setGlobalQuery] = useState('')
   const [castMessage, setCastMessage] = useState('')
@@ -1072,6 +1112,7 @@ function App() {
   const [backupMessage, setBackupMessage] = useState('')
   const [refreshingSource, setRefreshingSource] = useState(false)
   const [serverUrl, setServerUrlState] = useState(getApiUrl)
+  const [serverToken, setServerTokenState] = useState(getApiToken)
   const [serverMessage, setServerMessage] = useState('')
   const [studioEpisode, setStudioEpisode] = useState<{ sourceId: string; episodeId: string }>()
   const studioEpisodeRef = useRef<{ sourceId: string; episodeId: string } | undefined>(undefined)
@@ -1478,25 +1519,44 @@ function App() {
   }, [catalog])
   useEffect(() => {
     if (!podmixPlayer.isNative) return
-    let active = true
-    const artworkSources = catalog.filter((source) => Boolean(source.artworkUrl))
-    if (!artworkSources.length) return
-    void Promise.all(artworkSources.map(async (source) => {
+    // Ne demander que les jaquettes manquantes : URL pas encore résolue pour
+    // la source, pas déjà en vol, pas en échec récent (échecs persistés).
+    // Demandes bornées, au lieu de toutes les sources en parallèle à chaque
+    // changement de catalogue.
+    const failures = artworkFailuresRef.current ??= loadArtworkFailures()
+    const requests = selectArtworkRequests(
+      catalog,
+      cachedArtworkUrlBySourceRef.current,
+      artworkInFlightRef.current,
+      failures,
+    )
+    if (!requests.length) return
+    requests.forEach((request) => artworkInFlightRef.current.add(artworkRequestKey(request.sourceId, request.url)))
+    void runBounded(requests, ARTWORK_CONCURRENCY, async (request) => {
       try {
-        const cached = await podmixPlayer.cacheArtwork(source.artworkUrl)
-        return [source.id, cached.dataUrl || cached.uri] as const
+        const cached = await podmixPlayer.cacheArtwork(request.url)
+        const value = cached.dataUrl || cached.uri
+        if (!value) throw new Error('Jaquette vide')
+        if (failures[request.url] !== undefined) {
+          delete failures[request.url]
+          saveArtworkFailures(failures)
+        }
+        // La source a pu changer de jaquette (ou disparaître) pendant la demande.
+        if (catalogRef.current.find((source) => source.id === request.sourceId)?.artworkUrl !== request.url) return
+        cachedArtworkUrlBySourceRef.current.set(request.sourceId, request.url)
+        setCachedHomeArtwork((current) => current[request.sourceId] === value
+          ? current
+          : { ...current, [request.sourceId]: value })
       } catch {
         // L'image distante reste utilisable tant que le téléphone est en
         // ligne ; HomeArtwork affichera le logo de secours hors connexion.
-        return undefined
+        // L'échec est persisté : pas de nouvelle demande avant le délai.
+        failures[request.url] = Date.now()
+        saveArtworkFailures(failures)
+      } finally {
+        artworkInFlightRef.current.delete(artworkRequestKey(request.sourceId, request.url))
       }
-    })).then((entries) => {
-      if (!active) return
-      const resolved = entries.filter((entry): entry is readonly [string, string] => Boolean(entry))
-      if (!resolved.length) return
-      setCachedHomeArtwork((current) => ({ ...current, ...Object.fromEntries(resolved) }))
     })
-    return () => { active = false }
   }, [catalog])
   useEffect(() => {
     const protectedIds = protectedEpisodeIds(catalog, retentionContextRef.current)
@@ -1505,7 +1565,7 @@ function App() {
     if (limitedCatalog.every((source,index) => source === catalog[index])) return
     setCatalog(limitedCatalog)
     // A catalogue limit is never permission to delete a downloaded file.
-  }, [catalog, selectedEpisodeId, settings, favoriteTrackIds, history, listeningSessions, offlineEpisodes,
+  }, [catalog, selectedEpisodeId, settings, favoriteTrackIds, history, listeningSessions, offlineIdentityKey,
     completedEpisodeIds, nowPlaying, nativeDownloadsRestored, nativeFavoritesRestored, completedEpisodesReady])
 
   useEffect(() => {
@@ -1615,12 +1675,22 @@ function App() {
       const enteredEpisodes: Array<{ source: CatalogSource; episode: Episode }> = []
       let attemptedFeeds = 0
       let refreshedFeeds = 0
-      const refreshed = await Promise.all(catalogRef.current.map(async (source) => {
-        if (!source.feedUrl || !['podcast', 'show'].includes(source.kind)) return source
+      const changedSources = new Map<string, CatalogSource>()
+      await Promise.all(catalogRef.current.map(async (source) => {
+        if (!source.feedUrl || !['podcast', 'show'].includes(source.kind)) return
         attemptedFeeds += 1
         try {
-          const next = await importRssFeed(source.feedUrl, source.kind === 'show' ? 'show' : 'podcast', source.kind === 'show' ? settings.maxShowEpisodes : settings.maxPodcastEpisodes)
+          const kind = source.kind === 'show' ? 'show' as const : 'podcast' as const
+          const limit = source.kind === 'show' ? settings.maxShowEpisodes : settings.maxPodcastEpisodes
+          // Un flux aux ID d'épisodes dupliqués doit être relu en entier pour
+          // être réparé : un 304 le laisserait cassé. Les autres envoient
+          // leur ETag et un 304 garde le catalogue existant tel quel.
+          const ids = source.episodes.map((episode) => episode.id)
+          const next = new Set(ids).size !== ids.length
+            ? await importRssFeed(source.feedUrl, kind, limit)
+            : await refreshRssFeed(source.feedUrl, kind, limit)
           refreshedFeeds += 1
+          if (!next) return
           const hasRssBaseline = rssBaselineSourceIds.current.has(source.id)
           // La première lecture d'un podcast existant pose seulement la ligne
           // de base. Ensuite, seules les entrées apparues depuis cette ligne
@@ -1634,23 +1704,32 @@ function App() {
           establishRssBaseline(source.id)
           const latestSource = catalogRef.current.find(item => item.id === source.id) ?? source
           const merged = retainReferencedFeedEpisodes(latestSource, mergeCatalogSource(latestSource, next), protectedEpisodeIds(catalogRef.current, retentionContextRef.current))
-          if (!newlyArrived.length) return merged
+          if (!newlyArrived.length) {
+            changedSources.set(source.id, merged)
+            return
+          }
           const newIds = newlyArrived.map((episode) => episode.id)
           const visibleEpisodeIds = new Set(merged.episodes.map((episode) => episode.id))
-          return {
+          changedSources.set(source.id, {
             ...merged,
             newEpisodeIds: [...new Set([...(merged.newEpisodeIds ?? []), ...newIds])].filter((id) => visibleEpisodeIds.has(id)),
             unseenEpisodeIds: [...new Set([...(merged.unseenEpisodeIds ?? []), ...newIds])].filter((id) => visibleEpisodeIds.has(id)),
-          }
+          })
         } catch {
-          return source
+          // Flux injoignable : la source courante reste, sans nouvel état.
         }
       }))
       if (!stopped) {
         if (attemptedFeeds === 0 || refreshedFeeds > 0) {
           safeSetItem('podmix-last-feed-refresh', String(Date.now()))
         }
-        setCatalog(refreshed)
+        // Tous les flux en 304 (ou en échec) : aucun setCatalog, donc aucune
+        // cascade sauvegarde / jaquettes / Android Auto / file d'analyse.
+        if (!changedSources.size) return
+        // Appliquer par ID sur le catalogue courant : une source ajoutée ou
+        // enrichie pendant les requêtes n'est ni perdue ni ramenée en arrière.
+        const refreshed = catalogRef.current.map((source) => changedSources.get(source.id) ?? source)
+        setCatalog((current) => current.map((source) => changedSources.get(source.id) ?? source))
         enqueueNewEpisodesForTimestamping(enteredEpisodes.map(({ episode }) => episode))
         const nextEpisode = enteredEpisodes.sort((left, right) =>
           publishedTimestamp(right.episode.publishedAt) - publishedTimestamp(left.episode.publishedAt)
@@ -1699,7 +1778,11 @@ function App() {
     const restoreNativeFavorites = async () => {
       try {
         const native = await podmixPlayer.getFavorites()
-        if (active && native.initialized) setFavoriteTrackIds(native.ids)
+        // Favoris identiques : garder le tableau courant, sinon chaque retour
+        // au premier plan resynchronise les favoris et invalide la bibliothèque.
+        if (active && native.initialized) {
+          setFavoriteTrackIds((current) => sameIdList(current, native.ids) ? current : native.ids)
+        }
         if (active) setNativeFavoritesRestored(true)
       } finally {
         if (active) setNativeFavoritesReady(true)
@@ -1840,7 +1923,11 @@ function App() {
   }, [])
   useEffect(() => {
     if (!podmixPlayer.isNative) return
-    const offlineById = new Map(offlineEpisodes.filter((item) => item.status === 'completed' && item.localUri).map((item) => [item.id, item]))
+    // completedDownloadsKey (et non offlineEpisodes) déclenche cet effet :
+    // les octets d'un téléchargement en cours ne reconstruisent pas toutes
+    // les entrées Android Auto ni leur JSON complet toutes les 2 secondes.
+    // offlineEpisodesRef est déjà à jour, son effet est déclaré avant celui-ci.
+    const offlineById = new Map(offlineEpisodesRef.current.filter((item) => item.status === 'completed' && item.localUri).map((item) => [item.id, item]))
     const library: LibraryItem[] = catalog.flatMap<LibraryItem>((source) => {
       if (source.kind === 'radio' && source.streamUrl) {
         return [{
@@ -1960,7 +2047,7 @@ function App() {
         })
     }, 2_000)
     return () => window.clearTimeout(timer)
-  }, [catalog, offlineEpisodes, completedEpisodeIds])
+  }, [catalog, completedDownloadsKey, completedEpisodeIds])
   useEffect(() => {
     if (!podmixPlayer.isNative || !nativeFavoritesReady) return
     void podmixPlayer.syncFavorites(favoriteTrackIds)
@@ -2004,7 +2091,7 @@ function App() {
   }, [catalog, history, listeningSessions, completedEpisodeIds])
   useEffect(() => {
     void podmixPlayer.getStorage().then(setStorage).catch(() => undefined)
-  }, [offlineEpisodes])
+  }, [completedDownloadsKey])
   useEffect(() => {
     if (!podmixPlayer.isNative) return
     const listener = podmixPlayer.onStateChanged((state) => {
@@ -2248,78 +2335,34 @@ function App() {
       void nativeListener?.then((handle) => handle.remove()).catch(() => undefined)
     }
   }, [])
+  // Le gestionnaire Android continue les téléchargements même si la WebView
+  // est relancée ou en arrière-plan. Une seule lecture sérialisée les
+  // réconcilie : montage, retour au premier plan, retour de visibilité, et
+  // minuteur uniquement pendant qu'un téléchargement est actif.
   useEffect(() => {
-    if (!podmixPlayer.isNative || !offlineEpisodes.length) return
-    let cancelled = false
-    const refresh = async () => {
-      const results = await Promise.allSettled(
-        offlineEpisodesRef.current
-          .filter((episode) => episode.status !== 'preparing')
-          .map((episode) => podmixPlayer.getDownload(episode.id)),
-      )
-      const states = results.flatMap((result) => result.status === 'fulfilled' ? [result.value] : [])
-      if (cancelled) return
-      setOfflineEpisodes((items) => {
-        // Même tableau et mêmes objets si l'état natif est identique : évite
-        // un re-rendu complet et une écriture disque toutes les 2 secondes.
-        let changed = false
-        const next = items.map((item) => {
-          const updated = applyNativeDownloadState(item, states.find((candidate) => candidate.id === item.id))
-          if (updated !== item) changed = true
-          return updated
-        })
-        return changed ? next : items
-      })
+    if (!podmixPlayer.isNative) return
+    void refreshDownloads()
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') void refreshDownloads()
     }
-    void refresh().catch(() => undefined)
-    const timer = window.setInterval(() => { void refresh().catch(() => undefined) }, 2000)
-    return () => { cancelled = true; window.clearInterval(timer) }
-  }, [offlineEpisodes.length])
-
-  // Le gestionnaire Android continue les téléchargements même si la WebView est
-  // relancée. On restaure donc son état ici, afin que la ligne de l'épisode et
-  // la section « Hors connexion » restent toujours synchronisées.
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    const listener = CapacitorApp.addListener('appStateChange', ({ isActive }) => {
+      if (isActive) void refreshDownloads()
+    })
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      void listener.then((handle) => handle.remove()).catch(() => undefined)
+    }
+    // refreshDownloads ne lit que des refs et des setters stables.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+  const hasActiveDownload = offlineEpisodes.some((item) => downloadIsActiveStatus(item.status))
   useEffect(() => {
-    if (!podmixPlayer.isNative || !catalog.length) return
-    let cancelled = false
-    void podmixPlayer.listDownloads().then(({ downloads }) => {
-      if (cancelled) return
-      const episodes = new Map<string, { episode: Episode; source: CatalogSource }>()
-      for (const source of catalog) {
-        for (const episode of source.episodes) episodes.set(episode.id, { episode, source })
-      }
-      setOfflineEpisodes((current) => {
-        const byId = new Map(current.map((item) => [item.id, item]))
-        for (const state of downloads) {
-          if (state.status === 'not_found' || state.status === 'unknown') continue
-          const match = episodes.get(state.id)
-          // Les DJ sets n'ont pas toujours d'URL audio directe : leur URL
-          // YouTube/SoundCloud est transformée par le relais Podmix. Ne pas
-          // les exclure ici, sinon l'état « hors connexion » disparaît de la
-          // liste après un redémarrage de l'application.
-          if (!match || (!match.episode.audioUrl && !(match.source.kind === 'dj' && match.episode.sourceUrl))) continue
-          const remoteUrl = match.source.kind === 'dj' && match.episode.sourceUrl
-            ? liveSetStreamUrl(match.episode.sourceUrl)
-            : match.episode.audioUrl
-          const previous = byId.get(state.id)
-          byId.set(state.id, {
-            id: state.id,
-            title: match.episode.title,
-            artist: match.source.title,
-            remoteUrl,
-            localUri: state.localUri ?? previous?.localUri,
-            status: state.status,
-            bytesDownloaded: state.bytesDownloaded,
-            totalBytes: state.totalBytes,
-            addedAt: previous?.addedAt ?? new Date().toISOString(),
-          })
-        }
-        return [...byId.values()]
-      })
-      setNativeDownloadsRestored(true)
-    }).catch(() => undefined)
-    return () => { cancelled = true }
-  }, [catalog])
+    if (!podmixPlayer.isNative || !hasActiveDownload) return
+    const timer = window.setInterval(() => { void refreshDownloads() }, 2000)
+    return () => window.clearInterval(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasActiveDownload])
 
   const selected = tracks.find((track) => track.id === selectedId) ?? tracks[0] ?? {
     id: 0, time: currentTime, artist: '—', title: 'Aucune transition', confidence: 0, source: 'manual' as const,
@@ -2459,8 +2502,10 @@ function App() {
   }
 
   async function syncTimestampJobStatuses() {
+    // Seuls les jobs non terminaux peuvent avoir bougé en arrière-plan :
+    // réinterroger tous les jobs connus, terminés compris, martelait le serveur.
     const pending = catalogRef.current.flatMap((source) => source.episodes
-      .filter((episode) => Boolean(episode.analysis?.jobId))
+      .filter((episode) => Boolean(episode.analysis?.jobId) && analysisIsActive(episode.analysis?.status))
       .map((episode) => ({ sourceId: source.id, episodeId: episode.id, jobId: episode.analysis!.jobId })))
     await Promise.all(pending.map(async (target) => {
       try {
@@ -3424,6 +3469,46 @@ function App() {
     }
   }
 
+  /**
+   * « Depuis le début » explicite : écrire une reprise à 0 horodatée
+   * maintenant, côté frontend aussi. Sans elle, la règle des 5 secondes
+   * (canPersistResumeProgress) laissait l'ancienne position — historique,
+   * session ou native — redevenir la reprise si l'on quittait tout de suite.
+   * Le point le plus récent gagne dans selectPlaybackResume.
+   */
+  async function playFromBeginning(source: CatalogSource, episode: Episode) {
+    const now = new Date()
+    const duration = Math.max(
+      parseDuration(episode.duration),
+      historyRef.current.find((item) => item.id === episode.id)?.duration ?? 0,
+    )
+    const item: HistoryItem = {
+      id: episode.id,
+      title: episode.title,
+      artist: source.title,
+      url: episode.audioUrl,
+      position: 0,
+      ...(duration > 0 ? { duration } : {}),
+      completed: false,
+      playedAt: now.toISOString(),
+    }
+    const nextHistory = [item, ...historyRef.current.filter((entry) => entry.id !== episode.id)].slice(0, 1_000)
+    historyRef.current = nextHistory
+    savePlaybackHistory(nextHistory)
+    setHistory(nextHistory)
+    setListeningSessions((sessions) => {
+      const updated = updateListeningSessions(sessions, item, now)
+      saveListeningSessions(updated)
+      return updated
+    })
+    lastPersistedPlaybackRef.current = { id: episode.id, position: 0, at: now.getTime() }
+    // Même zéro horodaté côté natif, avant le chargement : c'est le seul
+    // appel de resetPlaybackResume, réservé à cette demande explicite.
+    // Un échec du pont ne doit pas empêcher la lecture depuis le début.
+    await podmixPlayer.resetPlaybackResume(episode.id).catch(() => undefined)
+    return playFromSource(source, episode.id, 0)
+  }
+
   async function playFromSource(source: CatalogSource, episodeId: string, startPosition?: number) {
     const requestId = beginPlaybackRequest()
     await syncCastOutput()
@@ -3939,6 +4024,9 @@ function App() {
       setDownloadMessage(error instanceof Error ? `Téléchargement impossible : ${error.message}` : 'Téléchargement impossible · vous pouvez réessayer')
     } finally {
       pendingDownloadIdsRef.current.delete(id)
+      // Invalide toute liste lue avant l'enregistrement natif de la demande,
+      // qui marquerait sinon ce téléchargement en échec.
+      void refreshDownloads()
     }
   }
 
@@ -3986,6 +4074,8 @@ function App() {
     await podmixPlayer.removeDownload(episode.id)
     setOfflineEpisodes((items) => items.filter((item) => item.id !== episode.id))
     setDownloadMessage('Téléchargement supprimé')
+    // Invalide toute liste encore en vol, qui ré-ajouterait le fichier supprimé.
+    void refreshDownloads()
   }
 
   async function refreshOutputDevices() {
@@ -4695,15 +4785,24 @@ function App() {
     let feedError = ''
     try {
       let refreshedSource = selectedSource
+      let feedUnchanged = false
       try {
-        const refreshed = await importRssFeed(selectedSource.feedUrl, selectedSource.kind === 'show' ? 'show' : 'podcast', selectedSource.kind === 'show' ? settings.maxShowEpisodes : settings.maxPodcastEpisodes)
-        const newlyArrived = newEpisodesFromFeed(selectedSource, refreshed)
-        const latestSource = catalogRef.current.find(item => item.id === selectedSource.id) ?? selectedSource
-        const merged = retainReferencedFeedEpisodes(latestSource, mergeCatalogSource(latestSource, refreshed), protectedEpisodeIds(catalogRef.current, retentionContextRef.current))
-        const visibleEpisodeIds = new Set(merged.episodes.map((episode) => episode.id))
-        refreshedSource = newlyArrived.length
-          ? { ...merged, newEpisodeIds: [...new Set([...(merged.newEpisodeIds ?? []), ...newlyArrived.map((episode) => episode.id)])].filter((id) => visibleEpisodeIds.has(id)) }
-          : merged
+        const refreshed = await refreshRssFeed(selectedSource.feedUrl, selectedSource.kind === 'show' ? 'show' : 'podcast', selectedSource.kind === 'show' ? settings.maxShowEpisodes : settings.maxPodcastEpisodes)
+        // 304 : le flux n'a pas bougé, on garde la source courante sans la
+        // remplacer. Le bouton garde son autre rôle explicite, relancer les
+        // timestamps d'un podcast, comme quand le flux est injoignable.
+        if (!refreshed) {
+          feedUnchanged = true
+          refreshedSource = catalogRef.current.find(item => item.id === selectedSource.id) ?? selectedSource
+        } else {
+          const newlyArrived = newEpisodesFromFeed(selectedSource, refreshed)
+          const latestSource = catalogRef.current.find(item => item.id === selectedSource.id) ?? selectedSource
+          const merged = retainReferencedFeedEpisodes(latestSource, mergeCatalogSource(latestSource, refreshed), protectedEpisodeIds(catalogRef.current, retentionContextRef.current))
+          const visibleEpisodeIds = new Set(merged.episodes.map((episode) => episode.id))
+          refreshedSource = newlyArrived.length
+            ? { ...merged, newEpisodeIds: [...new Set([...(merged.newEpisodeIds ?? []), ...newlyArrived.map((episode) => episode.id)])].filter((id) => visibleEpisodeIds.has(id)) }
+            : merged
+        }
       } catch (error) {
         // Le bouton Actualiser doit aussi pouvoir relancer les timestamps quand
         // le flux RSS est momentanément indisponible.
@@ -4711,7 +4810,9 @@ function App() {
       }
 
       if (selectedSource.kind === 'show') {
-        setCatalog((items) => items.map((source) => source.id === selectedSource.id ? stripShowTimestamping(refreshedSource) : source))
+        if (!feedUnchanged) {
+          setCatalog((items) => items.map((source) => source.id === selectedSource.id ? stripShowTimestamping(refreshedSource) : source))
+        }
         if (feedError) setFeedError(feedError)
         return
       }
@@ -4840,8 +4941,19 @@ function App() {
   async function saveAndTestServer() {
     setServerMessage('Connexion…')
     try {
-      const saved = setApiUrl(serverUrl)
-      setServerUrlState(saved)
+      try {
+        const saved = setApiUrl(serverUrl)
+        setServerUrlState(saved)
+        // Jeton local uniquement, jamais loggé. /health est exempt d'auth :
+        // ce test prouve que le serveur répond, pas que le jeton est le bon.
+        setServerTokenState(setApiToken(serverToken))
+      } finally {
+        // Configuration réellement en vigueur (adresse ou jeton, jeton
+        // effacé compris, enregistrement partiel aussi) pour le natif,
+        // avant le test : elle vaut même si le serveur ne répond pas.
+        // Un échec du pont ne bloque ni le test ni l'app.
+        await podmixPlayer.configureApiAuth(getApiUrl()).catch(() => undefined)
+      }
       const health = await testApi()
       setServerMessage(`Connecté · ${health.mode}`)
     } catch (error) {
@@ -5202,7 +5314,7 @@ function App() {
             <section><h2>Limites du catalogue</h2><label className="limit-setting"><span>Podcasts<small>{settings.maxPodcastEpisodes} épisodes par source</small></span><input type="range" min="10" max="500" step="10" value={settings.maxPodcastEpisodes} onChange={(event) => changeSetting('maxPodcastEpisodes', Number(event.target.value))} /></label><label className="limit-setting"><span>Émissions<small>{settings.maxShowEpisodes} épisodes par source</small></span><input type="range" min="10" max="500" step="10" value={settings.maxShowEpisodes} onChange={(event) => changeSetting('maxShowEpisodes', Number(event.target.value))} /></label><label className="limit-setting"><span>DJ sets<small>{settings.maxDjEpisodes} sets par DJ</small></span><input type="range" min="10" max="200" step="10" value={settings.maxDjEpisodes} onChange={(event) => changeSetting('maxDjEpisodes', Number(event.target.value))} /></label></section>
             <section><h2>Appareils</h2><button className="device-row" onClick={openOutputPicker}><Cast size={18} /><span>Sortie audio<small>{activeOutput.name}</small></span><ChevronDown size={16} /></button></section>
             <section><h2>Données</h2><p className="settings-copy">Exportez une sauvegarde ou importez le JSON produit par le convertisseur Room.</p><div className="backup-actions"><button onClick={exportBackup}><Download size={15} /> Exporter</button><button onClick={() => backupInputRef.current?.click()}><CloudUpload size={15} /> Importer</button><input ref={backupInputRef} type="file" accept="application/json,.json" onChange={importBackup} hidden /></div>{backupMessage && <small className="backup-message">{backupMessage}</small>}</section>
-            <section><h2>Serveur Podmix</h2><p className="settings-copy">Adresse du moteur de détection et des annuaires. Sur un téléphone, utilisez l’adresse HTTPS de votre serveur ou son IP locale en debug.</p><div className="server-settings"><input type="url" value={serverUrl} onChange={(event) => setServerUrlState(event.target.value)} placeholder="https://podmix.example.com" /><button onClick={saveAndTestServer}>Enregistrer et tester</button></div>{serverMessage && <small className="backup-message">{serverMessage}</small>}</section>
+            <section><h2>Serveur Podmix</h2><p className="settings-copy">Adresse du moteur de détection et des annuaires. Sur un téléphone, utilisez l’adresse HTTPS de votre serveur ou son IP locale en debug.</p><div className="server-settings"><input type="url" value={serverUrl} onChange={(event) => setServerUrlState(event.target.value)} placeholder="https://podmix.example.com" aria-label="Adresse du serveur Podmix" /><input type="password" value={serverToken} onChange={(event) => setServerTokenState(event.target.value)} placeholder="Jeton d’accès (si le serveur l’exige)" aria-label="Jeton d’accès du serveur Podmix" autoComplete="off" /><button onClick={saveAndTestServer}>Enregistrer et tester</button></div>{serverMessage && <small className="backup-message">{serverMessage}</small>}</section>
             <section><h2>Mises à jour</h2><p className="settings-copy">Version installée : <strong>{appInfo.versionName}</strong><small>Code de version : {appInfo.versionCode || '—'}</small><small>Dernière mise à jour : {formatUpdateDate(appInfo.lastUpdateTime)}</small></p><p className="settings-copy">{updateMessage}</p>{availableUpdate && (updateProgress ? (
               <div className="device-row" style={{ opacity: 0.7 }}>
                 <Download size={18} />
@@ -5316,7 +5428,7 @@ function App() {
                     {selectedSource.kind !== 'show' && <span className={`episode-timestamp-status ${selectedEpisodeTimestampStatus?.tone ?? 'idle'}`}>Origine des repères · {selectedEpisodeTimestampStatus?.label ?? 'À vérifier'}</span>}
                     <div className="source-actions">
                       <button onClick={() => playFromSource(selectedSource, selectedEpisode.id)} disabled={!selectedEpisode.audioUrl && !(selectedSource.kind === 'dj' && selectedEpisode.sourceUrl)}>{nowPlaying?.id === selectedEpisode.id && nowPlaying.scope === 'episode' && globalPlaying ? <Pause size={14} /> : <Play size={14} fill="currentColor" />} {selectedEpisodeResumePosition > 1 ? `Reprendre · ${formatTime(selectedEpisodeResumePosition)}` : 'Lire depuis le début'}</button>
-                      {selectedEpisodeResumePosition > 1 && <button onClick={() => playFromSource(selectedSource, selectedEpisode.id, 0)} disabled={!selectedEpisode.audioUrl && !(selectedSource.kind === 'dj' && selectedEpisode.sourceUrl)}><RotateCcw size={14} /> Depuis le début</button>}
+                      {selectedEpisodeResumePosition > 1 && <button onClick={() => playFromBeginning(selectedSource, selectedEpisode)} disabled={!selectedEpisode.audioUrl && !(selectedSource.kind === 'dj' && selectedEpisode.sourceUrl)}><RotateCcw size={14} /> Depuis le début</button>}
                       {selectedSource.kind !== 'show' && <button onClick={() => void (selectedSource.kind === 'dj' ? refreshLiveSetEpisode(selectedSource, selectedEpisode) : refreshEpisodeAnalysis(selectedSource, selectedEpisode))} disabled={selectedSource.kind === 'dj' && liveSetBusyId === selectedEpisode.id}><RotateCcw size={14} /> {selectedSource.kind === 'dj' && liveSetBusyId === selectedEpisode.id ? 'Actualisation…' : 'Actualiser'}</button>}
                       <button
                         className={`episode-download-action ${selectedEpisodeDownloadState} ${selectedEpisodeIsOffline ? 'offline-ready' : ''}`}

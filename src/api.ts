@@ -3,14 +3,22 @@ import { isPrivateLanUrl, selectBoseRelayUrl } from './lanRelay'
 import type { CatalogSource, DetectionJob, DjSearchResult, LiveSetDetails, LiveSetSearchResult, LiveSetTrack, PodcastSearchResult } from './domain'
 import { Capacitor } from '@capacitor/core'
 import { safeSetItem } from './safeStorage'
+import { getApiToken } from './apiToken'
+
+export { getApiToken, setApiToken } from './apiToken'
 
 const API_TIMEOUT_MS = 45_000
 
 async function apiFetch(input: RequestInfo | URL, init: RequestInit = {}, timeoutMs = API_TIMEOUT_MS) {
   const controller = new AbortController()
   const timeout = window.setTimeout(() => controller.abort(), timeoutMs)
+  // Tous les appels d'apiFetch visent le serveur Podmix. Sans jeton, aucun
+  // en-tête : l'app continue de marcher contre un backend sans auth.
+  const headers = new Headers(init.headers)
+  const token = getApiToken()
+  if (token && !headers.has('Authorization')) headers.set('Authorization', `Bearer ${token}`)
   try {
-    return await fetch(input, { ...init, signal: controller.signal })
+    return await fetch(input, { ...init, headers, signal: controller.signal })
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') {
       throw new Error('Le serveur ne répond pas dans le délai prévu')
@@ -108,13 +116,76 @@ export async function createSharePage(payload: ShareRequest): Promise<{ id: stri
   return { id: body.id, shareUrl: body.shareUrl, expiresAt: body.expiresAt }
 }
 
-export async function importRssFeed(url: string, kind: 'podcast' | 'show' = 'podcast', limit = 100): Promise<CatalogSource> {
+const RSS_ETAGS_KEY = 'podmix-rss-etags-v1'
+
+function rssEtagKey(url: string, kind: string, limit: number): string {
+  return `${kind}\u0000${limit}\u0000${url}`
+}
+
+function loadRssEtags(): Record<string, string> {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(RSS_ETAGS_KEY) ?? '{}') as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    return Object.fromEntries(
+      Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === 'string' && Boolean(entry[1])),
+    )
+  } catch {
+    return {}
+  }
+}
+
+function rememberRssEtag(key: string, etag: string | null): void {
+  const etags = loadRssEtags()
+  // Un serveur qui ne renvoie plus d'ETag (ancien backend) fait oublier
+  // l'ancien : on ne renverra pas un If-None-Match qu'il ne comprend pas.
+  if (etag) etags[key] = etag
+  else delete etags[key]
+  safeSetItem(RSS_ETAGS_KEY, JSON.stringify(etags))
+}
+
+async function requestRssFeed(
+  url: string,
+  kind: 'podcast' | 'show',
+  limit: number,
+  conditional: boolean,
+): Promise<CatalogSource | null> {
+  const key = rssEtagKey(url, kind, limit)
+  const etag = conditional ? loadRssEtags()[key] : undefined
   const response = await apiFetch(`${getApiUrl()}/v1/catalog/rss`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url, kind, limit }),
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(etag ? { 'If-None-Match': etag } : {}),
+    },
+    body: JSON.stringify({ url, kind, limit }),
   })
-  const payload = await response.json()
+  if (response.status === 304) {
+    // 304 seulement en réponse à notre If-None-Match ; sans lui, il n'y a
+    // aucun catalogue local à garder et c'est une erreur du serveur.
+    if (etag) return null
+    throw new Error('Import du flux impossible')
+  }
+  const payload = await response.json().catch(() => ({})) as CatalogSource & { message?: string }
   if (!response.ok) throw new Error(payload.message ?? 'Import du flux impossible')
+  rememberRssEtag(key, response.headers.get('ETag'))
   return normalizeCatalogSourceText(payload)
+}
+
+/** Import initial : toujours inconditionnel, sinon un 304 laisserait l'app sans source. */
+export async function importRssFeed(url: string, kind: 'podcast' | 'show' = 'podcast', limit = 100): Promise<CatalogSource> {
+  const source = await requestRssFeed(url, kind, limit, false)
+  if (!source) throw new Error('Import du flux impossible')
+  return source
+}
+
+/**
+ * Actualisation d'un flux déjà au catalogue. Renvoie null sur 304 : le
+ * catalogue existant est à jour, l'appelant ne doit ni le remplacer ni
+ * déclencher la cascade (sauvegarde, jaquettes, Android Auto). Contre un
+ * serveur sans ETag, la requête reste ordinaire et renvoie toujours la source.
+ */
+export async function refreshRssFeed(url: string, kind: 'podcast' | 'show' = 'podcast', limit = 100): Promise<CatalogSource | null> {
+  return requestRssFeed(url, kind, limit, true)
 }
 
 export async function searchRadios(query: string): Promise<CatalogSource[]> {
@@ -280,7 +351,12 @@ export function observeDetectionJob(
   onUpdate: (job: DetectionJob) => void,
   onError: () => void,
 ) {
-  const events = new EventSource(`${getApiUrl()}/v1/detection-jobs/${jobId}/events`)
+  // EventSource ne peut pas porter d'en-tête Authorization, et le jeton ne
+  // doit jamais passer dans l'URL : avec un jeton, on suit le job par le
+  // polling authentifié déjà prévu en repli.
+  const events = getApiToken()
+    ? undefined
+    : new EventSource(`${getApiUrl()}/v1/detection-jobs/${jobId}/events`)
   let terminal = false
   let polling = false
   let pollTimer = 0
@@ -289,7 +365,7 @@ export function observeDetectionJob(
     onUpdate(job)
     terminal = ['completed', 'failed', 'cancelled'].includes(job.status)
     if (terminal) {
-      events.close()
+      events?.close()
       window.clearTimeout(pollTimer)
     }
   }
@@ -307,7 +383,7 @@ export function observeDetectionJob(
       if (!terminal) pollTimer = window.setTimeout(poll, retryDelay)
     }
   }
-  events.addEventListener('job.updated', (event) => {
+  events?.addEventListener('job.updated', (event) => {
     try {
       const job = JSON.parse((event as MessageEvent).data) as DetectionJob
       finish(job)
@@ -319,16 +395,20 @@ export function observeDetectionJob(
       }
     }
   })
-  events.onerror = () => {
+  if (events) events.onerror = () => {
     events.close()
     if (!polling && !terminal) {
       polling = true
       void poll()
     }
   }
+  if (!events) {
+    polling = true
+    void poll()
+  }
   return () => {
     terminal = true
-    events.close()
+    events?.close()
     window.clearTimeout(pollTimer)
   }
 }
