@@ -1984,7 +1984,7 @@ public class PodmixPlayerPlugin extends Plugin implements Player.Listener {
         if ("work".equals(preferences.getString(id + ".engine", ""))) {
             JSObject existing = workDownloadState(id, preferences);
             String status = existing.getString("status", "unknown");
-            if ("queued".equals(status) || "downloading".equals(status) || "completed".equals(status)) {
+            if (OfflineDownloadWorker.shouldReturnExisting(status, OfflineDownloadService.isActive(id))) {
                 call.resolve(existing);
                 return;
             }
@@ -2027,26 +2027,30 @@ public class PodmixPlayerPlugin extends Plugin implements Player.Listener {
             // requêtes de Podmix dans l'état « queued » indéfiniment, même
             // lorsque le réseau est disponible. WorkManager exécute le flux
             // avec l'UID de Podmix et reste relançable après un redémarrage.
-            Data input = new Data.Builder()
-                .putString(OfflineDownloadWorker.INPUT_ID, id)
-                .putString(OfflineDownloadWorker.INPUT_URL, url)
-                .putString(OfflineDownloadWorker.INPUT_EXTRACT_FROM, extractFrom)
-                .putString(OfflineDownloadWorker.INPUT_PATH, destination.getAbsolutePath())
-                .build();
-            OneTimeWorkRequest work = new OneTimeWorkRequest.Builder(OfflineDownloadWorker.class)
-                .setInputData(input)
-                .setConstraints(new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
-                .build();
             preferences.edit()
                 .putString(id + ".engine", "work")
                 .putString(id + ".path", destination.getAbsolutePath())
                 .putString(id + ".status", "queued")
-                .putLong(id + ".bytesDownloaded", 0)
-                .putLong(id + ".totalBytes", -1)
+                .putLong(id + ".bytesDownloaded", new File(destination.getAbsolutePath() + ".part").length())
+                .putLong(id + ".totalBytes", preferences.getLong(id + ".totalBytes", -1))
                 .remove(id + ".error")
                 .apply();
-            WorkManager.getInstance(getContext()).enqueueUniqueWork(offlineWorkName(id), ExistingWorkPolicy.REPLACE, work);
+            // Immediate foreground service, started now while the app is
+            // visible: leaving the screen must not stop or defer the
+            // download. WorkManager is only the fallback if Android
+            // refuses the start, and the retry after a network cut.
+            Intent service = new Intent(getContext(), OfflineDownloadService.class)
+                .putExtra(OfflineDownloadService.EXTRA_ID, id)
+                .putExtra(OfflineDownloadService.EXTRA_URL, url)
+                .putExtra(OfflineDownloadService.EXTRA_EXTRACT_FROM, extractFrom)
+                .putExtra(OfflineDownloadService.EXTRA_PATH, destination.getAbsolutePath());
+            try {
+                androidx.core.content.ContextCompat.startForegroundService(getContext(), service);
+            } catch (Exception refused) {
+                Log.w("PodmixDownload", "Foreground download refused; deferred retry", refused);
+                OfflineDownloadWorker.enqueueRetry(getContext(), id, url, extractFrom,
+                    destination.getAbsolutePath());
+            }
             JSObject result = new JSObject();
             result.put("id", id);
             result.put("status", "queued");
@@ -2155,6 +2159,7 @@ public class PodmixPlayerPlugin extends Plugin implements Player.Listener {
         }
         SharedPreferences preferences = downloads();
         if ("work".equals(preferences.getString(id + ".engine", ""))) {
+            OfflineDownloadService.cancel(id);
             WorkManager.getInstance(getContext()).cancelUniqueWork(offlineWorkName(id));
         }
         long requestId = preferences.getLong(id + ".requestId", -1);
@@ -2988,7 +2993,7 @@ public class PodmixPlayerPlugin extends Plugin implements Player.Listener {
     }
 
     private static String offlineWorkName(String id) {
-        return "podmix-offline-" + Integer.toHexString(id.hashCode());
+        return OfflineDownloadWorker.workName(id);
     }
 
     private JSObject workDownloadState(String id, SharedPreferences preferences) {
