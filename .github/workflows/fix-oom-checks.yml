@@ -1,0 +1,74 @@
+name: fix-oom-checks
+
+# Validation de la branche fix/oom-telechargements-backend, sans publication.
+# - tests unitaires web + build, tests serveur
+# - tests unitaires Android JVM + APK ng DEBUG (non distribue, URL prod neutralisee)
+# - aucun secret, aucune mutation prod, aucune donnee reelle
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [fix/oom-telechargements-backend]
+
+concurrency:
+  group: fix-oom-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  web-server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: npm ci --no-audit --no-fund --ignore-scripts
+      - name: Tests unitaires web
+        run: npm run test:unit
+      - name: Lint et build
+        run: |
+          npm run lint
+          npm run build
+      - name: Tests serveur
+        run: |
+          python -m pip install -r server/requirements.txt scipy
+          python -m unittest discover -s server/tests -v
+
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Neutraliser l URL serveur prod pour ce build de test
+        run: |
+          set -euo pipefail
+          sed -i 's|^VITE_API_URL=.*|VITE_API_URL=|' .env.production
+          sed -i 's|^VITE_UPDATE_MANIFEST_URL=.*|VITE_UPDATE_MANIFEST_URL=|' .env.production
+      - run: npm ci --no-audit --no-fund --ignore-scripts
+      - name: Tests unitaires Android JVM
+        run: |
+          npm run build
+          npx cap sync android
+          cd android
+          ./gradlew testNgDebugUnitTest
+      - name: APK ng debug (non distribue)
+        run: |
+          set -euo pipefail
+          cd android && ./gradlew assembleNgDebug
+          ls -l app/build/outputs/apk/ng/debug/

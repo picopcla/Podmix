@@ -47,6 +47,49 @@ public class FirstLibraryLoadTest {
     }
 
     @Test
+    public void aColdRootIsImmediateWhileItsChildrenWaitForRealData() throws Exception {
+        // The 2026-12-16 car failure: Media3's legacy stub blocks the
+        // main thread in future.get() on the root, so a root held for
+        // the snapshot can never be answered by the runnable posted
+        // back to that thread. The root must already be done when it is
+        // returned; only the detached children may wait.
+        ExecutorService waiters = Executors.newCachedThreadPool();
+        try {
+            FirstLibraryLoad gate = new FirstLibraryLoad(waiters);
+            AtomicBoolean libraryReady = new AtomicBoolean(false);
+            AtomicInteger loadRequests = new AtomicInteger();
+            List<Runnable> mainThread = new ArrayList<>();
+
+            ListenableFuture<String> root = gate.rootNow(
+                loadRequests::incrementAndGet, () -> "podmix-root");
+            assertTrue(root.isDone());
+            assertEquals("podmix-root", root.get());
+            assertFalse(gate.isLoaded());
+            assertEquals(1, loadRequests.get());
+
+            ListenableFuture<String> children = gate.afterLoad(
+                loadRequests::incrementAndGet,
+                5_000,
+                mainThread::add,
+                () -> libraryReady.get() ? "Podcasts" : "Aucun élément"
+            );
+            assertFalse(children.isDone());
+
+            libraryReady.set(true);
+            gate.markLoaded();
+            long deadline = System.currentTimeMillis() + 5_000;
+            while (mainThread.isEmpty() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(5);
+            }
+            assertEquals(1, mainThread.size());
+            mainThread.get(0).run();
+            assertEquals("Podcasts", children.get());
+        } finally {
+            waiters.shutdownNow();
+        }
+    }
+
+    @Test
     public void warmBrowseAnswersImmediatelyWithoutRequestingALoad() throws Exception {
         FirstLibraryLoad gate = new FirstLibraryLoad(Runnable::run);
         gate.markLoaded();

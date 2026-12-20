@@ -298,9 +298,9 @@ public class PodmixPlaybackService extends MediaLibraryService {
                 schedulePlaybackRecovery("player-error");
             }
         });
-        // First snapshot as early as possible. Android Auto callbacks that
-        // arrive before it is published hold their future until it lands
-        // (FirstLibraryLoad): answering the empty snapshot and notifying
+        // First snapshot as early as possible. Android Auto answers that
+        // need it hold their future until it lands (FirstLibraryLoad,
+        // root excepted): answering the empty snapshot and notifying
         // afterwards left the car on "Aucun élément".
         requestLibraryRebuild();
         trackHandler.post(trackPresentationUpdater);
@@ -790,14 +790,19 @@ public class PodmixPlaybackService extends MediaLibraryService {
             MediaSession.ControllerInfo browser,
             @Nullable LibraryParams params
         ) {
-            return afterFirstLibrary(() -> libraryRootLoaded(session, browser, params));
+            // Never held for the first snapshot: Media3's legacy stub
+            // blocks the main thread on this future with no timeout, and
+            // a held answer is posted back to that same thread, which
+            // deadlocked Android Auto on a black spinner (2026-12-16).
+            // The root is static (no library, no player); its children
+            // still wait for the snapshot in onGetChildren.
+            return firstLibraryLoad.rootNow(
+                PodmixPlaybackService.this::requestLibraryRebuild,
+                () -> libraryRoot(params)
+            );
         }
 
-        private ListenableFuture<LibraryResult<MediaItem>> libraryRootLoaded(
-            MediaLibrarySession session,
-            MediaSession.ControllerInfo browser,
-            @Nullable LibraryParams params
-        ) {
+        private LibraryResult<MediaItem> libraryRoot(@Nullable LibraryParams params) {
             MediaItem root = new MediaItem.Builder()
                 .setMediaId(ROOT_ID)
                 .setMediaMetadata(new MediaMetadata.Builder()
@@ -810,7 +815,7 @@ public class PodmixPlaybackService extends MediaLibraryService {
                     .setIsPlayable(false)
                     .build())
                 .build();
-            return Futures.immediateFuture(LibraryResult.ofItem(root, params));
+            return LibraryResult.ofItem(root, params);
         }
 
         @Override

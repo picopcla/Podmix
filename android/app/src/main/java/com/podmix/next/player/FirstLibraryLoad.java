@@ -29,6 +29,16 @@ import java.util.function.Supplier;
  * bounded wait keeps a broken library file from hanging the car
  * forever: after the timeout the current (possibly empty) snapshot is
  * served, which is no worse than answering empty straight away.
+ *
+ * The library root is the one exception: it must never wait. Media3's
+ * legacy browser stub calls onGetLibraryRoot on the main thread and
+ * then blocks that same thread in ListenableFuture.get() with no
+ * timeout, while a held answer can only be computed by a runnable
+ * posted back to the main thread. Holding the root therefore deadlocks
+ * the service for good (observed 2026-12-16: black Android Auto screen
+ * with a spinner, main thread unresponsive, no crash). The root item
+ * is static, so it is answered at once and only its children, whose
+ * legacy result is detached, wait for the snapshot.
  */
 final class FirstLibraryLoad {
     private final CountDownLatch loaded = new CountDownLatch(1);
@@ -44,6 +54,17 @@ final class FirstLibraryLoad {
 
     boolean isLoaded() {
         return loaded.getCount() == 0;
+    }
+
+    /**
+     * Answers the static library root immediately, loaded or not, after
+     * making sure a first load is on its way for the children that will
+     * be asked next. See the class comment: a held root future
+     * deadlocks Media3's legacy stub on the main thread.
+     */
+    <T> ListenableFuture<T> rootNow(Runnable requestLoad, Supplier<T> answer) {
+        if (!isLoaded()) requestLoad.run();
+        return Futures.immediateFuture(answer.get());
     }
 
     /**

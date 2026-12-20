@@ -30,6 +30,7 @@ import { safeSetItem, useStorageFailures } from './safeStorage'
 import { durableStorageDiagnostics, readDurableItem, saveStateItem } from './durableStorage'
 import { completedDownloadsSignature, createDownloadRefresher, downloadIsActiveStatus, mergeNativeDownloads, offlineIdentitySignature, sameIdList } from './downloadSync'
 import type { DownloadCatalogEntry } from './downloadSync'
+import { formatDurationLabel, formatTime } from './durationFormat'
 import { ARTWORK_CONCURRENCY, artworkRequestKey, loadArtworkFailures, runBounded, saveArtworkFailures, selectArtworkRequests } from './artworkCache'
 import type { ArtworkFailures } from './artworkCache'
 
@@ -142,14 +143,6 @@ function stripShowTimestamping(source: CatalogSource): CatalogSource {
     musical: false,
     episodes: source.episodes.map(({ tracks: _tracks, analysis: _analysis, webTracklistUrl: _webTracklistUrl, ...episode }) => episode),
   }
-}
-
-function formatTime(seconds: number) {
-  const safe = Number.isFinite(seconds) ? Math.max(0, seconds) : 0
-  const hours = Math.floor(safe / 3600)
-  const minutes = Math.floor((safe % 3600) / 60)
-  const secs = Math.floor(safe % 60)
-  return hours > 0 ? `${hours}:${minutes.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}` : `${minutes}:${secs.toString().padStart(2, '0')}`
 }
 
 function formatUpdateDate(timestamp: number) {
@@ -5511,7 +5504,7 @@ function App() {
                         </div>
                       </button>
                       {timestampStatus && <button className={`episode-timestamp-indicator ${timestampStatus.tone}`} onClick={(event) => { event.stopPropagation(); void openEpisodeInStudio(selectedSource, episode) }} aria-label={`Origine des repères : ${timestampStatus.label}`} title={`Origine des repères : ${timestampStatus.label}`}>{timestampStatus.shortLabel}</button>}
-                      <span>{episode.duration}</span>
+                      <span>{formatDurationLabel(episode.duration)}</span>
                       <button className={`episode-download ${downloadState}`} style={{ '--download-progress': `${downloadPercent}%` } as CSSProperties} onClick={() => { if (downloadState !== 'completed') void downloadSourceEpisode(selectedSource, episode) }} disabled={!canDownload || downloadState === 'completed' || downloadActive} aria-label={downloadLabel} title={downloadLabel}>{downloadState === 'completed' ? <Check size={17} /> : downloadState === 'failed' ? '!' : downloadActive ? downloadState === 'downloading' ? `${downloadPercent}%` : <LoaderCircle className="spinning" size={15} /> : <Download size={16} />}</button>
                       {downloadState === 'completed' && offline && <button className="episode-download remove-download" onClick={() => void removeOffline(offline)} aria-label="Supprimer le téléchargement" title="Supprimer le téléchargement"><Trash2 size={15} /></button>}
                     </article>
