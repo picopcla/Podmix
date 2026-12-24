@@ -157,7 +157,14 @@ export function createDownloadRefresher<T>(
   }
 }
 
-/** Égalité d'ordre et de contenu : des favoris identiques ne doivent pas créer un nouvel état. */
+/**
+ * Égalité de contenu sans tenir compte de l'ordre : les mêmes favoris rangés
+ * autrement ne doivent pas créer un nouvel état ni réécrire le stockage natif.
+ */
 export function sameIdList(left: readonly string[], right: readonly string[]): boolean {
-  return left.length === right.length && left.every((id, index) => id === right[index])
+  if (left.length !== right.length) return false
+  if (left.every((id, index) => id === right[index])) return true
+  const sortedLeft = [...left].sort()
+  const sortedRight = [...right].sort()
+  return sortedLeft.every((id, index) => id === sortedRight[index])
 }

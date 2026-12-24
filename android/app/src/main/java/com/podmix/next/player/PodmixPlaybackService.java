@@ -249,6 +249,9 @@ public class PodmixPlaybackService extends MediaLibraryService {
                 lastPublishedTrackId = "";
                 updateSessionActivity(mediaItem);
                 refreshTrackPresentation();
+                // New episode/track reached while playing: journal it for the
+                // app history (Android Auto playback included).
+                if (player.isPlaying()) recordNativeHistory(false);
                 setExposedRepeatMode(exposedRepeatMode);
             }
 
@@ -263,6 +266,7 @@ public class PodmixPlaybackService extends MediaLibraryService {
                 // completion in the playback service as well, otherwise the
                 // car never receives the "Lu" state for that episode.
                 if (playbackState == Player.STATE_ENDED) {
+                    recordNativeHistory(true);
                     markCurrentEpisodeCompleted();
                     clearNativeResume(player.getCurrentMediaItem());
                 }
@@ -276,12 +280,20 @@ public class PodmixPlaybackService extends MediaLibraryService {
                     + " suppression=" + player.getPlaybackSuppressionReason());
                 if (!playWhenReady) {
                     saveNativeResume();
+                    // Only a session that really played is journaled: loading
+                    // or preparing a queue also sets playWhenReady to false.
+                    if (!historySessionKey.isEmpty()) recordNativeHistory(false);
                 }
                 if (!playWhenReady) {
                     cancelPendingRecovery();
                     playbackGeneration++;
                     consecutiveRecoveries = 0;
                 }
+            }
+
+            @Override
+            public void onIsPlayingChanged(boolean isPlaying) {
+                if (isPlaying) recordNativeHistory(false);
             }
 
             @Override
@@ -325,7 +337,10 @@ public class PodmixPlaybackService extends MediaLibraryService {
 
     private final Runnable nativeResumeSaver = new Runnable() {
         @Override public void run() {
-            if (player != null && player.isPlaying()) saveNativeResume();
+            if (player != null && player.isPlaying()) {
+                saveNativeResume();
+                recordNativeHistory(false);
+            }
             trackHandler.postDelayed(this, NATIVE_RESUME_SAVE_MS);
         }
     };
@@ -478,6 +493,200 @@ public class PodmixPlaybackService extends MediaLibraryService {
         } catch (Exception error) {
             Log.w("PodmixService", "Unable to keep native playback completion", error);
         }
+        }
+    }
+
+    // ---- Native listening history ----------------------------------------
+    // The app's "Historique" (listeningSessions) is only written by the
+    // WebView, while it runs in the foreground. Playback started from Android
+    // Auto, a Bluetooth/Bose button or with the screen off therefore never
+    // reached it. The service now journals every listening session itself;
+    // the app merges the journal into its history when it starts or comes
+    // back to the foreground, then acknowledges what it merged.
+    static final String NATIVE_HISTORY_PREFS = "podmix-native-history";
+    private static final Object NATIVE_HISTORY_LOCK = new Object();
+    private static final int NATIVE_HISTORY_LIMIT = 100;
+    private static final long NATIVE_HISTORY_COALESCE_MS = 30 * 60_000L;
+    private String historyEpisodeId = "";
+    private String historySessionKey = "";
+    private long historyLastSeenAt = 0;
+
+    private void recordNativeHistory(boolean completed) {
+        if (player == null) return;
+        MediaItem item = player.getCurrentMediaItem();
+        if (item == null || item.localConfiguration == null || isLiveRadioItem(item)) return;
+        if (player.getPlayerError() != null && !completed) return;
+        String episodeId = historyEpisodeIdFor(item);
+        if (episodeId.isEmpty()) return;
+        long now = System.currentTimeMillis();
+        long clipStartMs = Math.max(0, item.clippingConfiguration.startPositionMs);
+        boolean clipped = clipStartMs > 0
+            || item.clippingConfiguration.endPositionMs != C.TIME_END_OF_SOURCE;
+        // A clipped track counts its position from its own start.
+        long positionMs = Math.max(0, player.getCurrentPosition()) + clipStartMs;
+        long durationMs = clipped || player.getDuration() == C.TIME_UNSET
+            ? 0 : Math.max(0, player.getDuration());
+        if (completed && durationMs > 0) positionMs = durationMs;
+        // The end of a clipped favorite track is not the end of its episode.
+        if (completed && clipped) completed = false;
+        boolean stillOpen = episodeId.equals(historyEpisodeId)
+            && !historySessionKey.isEmpty()
+            && now - historyLastSeenAt < NATIVE_HISTORY_COALESCE_MS;
+        synchronized (NATIVE_HISTORY_LOCK) {
+            try {
+                SharedPreferences prefs = getSharedPreferences(NATIVE_HISTORY_PREFS, MODE_PRIVATE);
+                JSONArray all = new JSONArray(prefs.getString("items", "[]"));
+                JSONObject entry = null;
+                if (stillOpen) {
+                    for (int index = all.length() - 1; index >= 0; index--) {
+                        JSONObject candidate = all.optJSONObject(index);
+                        if (candidate != null && historySessionKey.equals(candidate.optString("key", ""))) {
+                            // A session already marked finished is not reopened.
+                            if (!candidate.optBoolean("completed", false)) entry = candidate;
+                            break;
+                        }
+                    }
+                }
+                if (entry == null && stillOpen) {
+                    // The app already merged and acknowledged this session:
+                    // recreate it under the same key so the merge updates it
+                    // instead of adding a duplicate.
+                    entry = new JSONObject();
+                    entry.put("key", historySessionKey);
+                    entry.put("episodeId", episodeId);
+                    entry.put("startedAt", now);
+                    all.put(entry);
+                }
+                if (entry == null && historySessionKey.isEmpty()) {
+                    // Service restarted mid-listen: continue the last stored
+                    // session of this episode when it is recent.
+                    JSONObject last = all.length() > 0 ? all.optJSONObject(all.length() - 1) : null;
+                    if (last != null && episodeId.equals(last.optString("episodeId", ""))
+                        && !last.optBoolean("completed", false)
+                        && now - last.optLong("updatedAt", 0) < NATIVE_HISTORY_COALESCE_MS) {
+                        entry = last;
+                        historySessionKey = last.optString("key", "");
+                    }
+                }
+                if (entry == null) {
+                    entry = new JSONObject();
+                    historySessionKey = episodeId + "-" + Long.toString(now, 36);
+                    entry.put("key", historySessionKey);
+                    entry.put("episodeId", episodeId);
+                    entry.put("startedAt", now);
+                    all.put(entry);
+                }
+                String[] meta = historyEpisodeMetadata(item, episodeId);
+                entry.put("title", meta[0]);
+                entry.put("artist", meta[1]);
+                entry.put("url", item.localConfiguration.uri.toString());
+                entry.put("positionMs", positionMs);
+                if (durationMs > 0) entry.put("durationMs", durationMs);
+                entry.put("updatedAt", now);
+                if (completed) entry.put("completed", true);
+                long revision = prefs.getLong("revision", 0) + 1;
+                entry.put("revision", revision);
+                while (all.length() > NATIVE_HISTORY_LIMIT) all.remove(0);
+                prefs.edit().putString("items", all.toString()).putLong("revision", revision).apply();
+            } catch (Exception error) {
+                Log.w("PodmixService", "Unable to record native listening history", error);
+                return;
+            }
+        }
+        historyEpisodeId = episodeId;
+        historyLastSeenAt = now;
+        if (completed) {
+            historySessionKey = "";
+            historyEpisodeId = "";
+        }
+    }
+
+    private String historyEpisodeIdFor(MediaItem item) {
+        Bundle extras = item.mediaMetadata.extras;
+        if (extras != null) {
+            String fromApp = extras.getString(MainActivity.EXTRA_EPISODE_ID, "");
+            if (fromApp != null && !fromApp.isBlank()) return plainEpisodeId(fromApp);
+        }
+        String mediaId = item.mediaId == null ? "" : item.mediaId;
+        String stripped = mediaId.startsWith(FAVORITE_PREFIX)
+            ? mediaId.substring(FAVORITE_PREFIX.length()) : mediaId;
+        int track = stripped.indexOf("::track::");
+        if (track > 0) return plainEpisodeId(stripped.substring(0, track));
+        String plain = plainEpisodeId(stripped);
+        if (plain.startsWith("episode::")) plain = plain.substring("episode::".length());
+        LibrarySnapshot snapshot = librarySnapshot.get();
+        LibraryEntry entry = snapshot.entriesByMediaId.get(mediaId);
+        if (entry != null) {
+            if (entry.item.mediaId.startsWith("episode::")) {
+                return entry.item.mediaId.substring("episode::".length());
+            }
+            if (entry.parentId.startsWith("episode::")) {
+                return entry.parentId.substring("episode::".length());
+            }
+            // Favorite alias: its group is the episode id.
+            if (FAVORITES_ID.equals(entry.parentId) && !entry.groupId.isBlank()
+                && snapshot.entriesByMediaId.containsKey("episode::" + entry.groupId)) {
+                return entry.groupId;
+            }
+        }
+        LibraryEntry container = episodeContainerFor(mediaId, snapshot);
+        if (container != null) return container.item.mediaId.substring("episode::".length());
+        if (!completionCandidateEpisodeId.isBlank() && plain.equals(completionCandidateEpisodeId)) {
+            return completionCandidateEpisodeId;
+        }
+        if (!completionCandidateEpisodeId.isBlank() && mediaId.startsWith("episode::")) {
+            return completionCandidateEpisodeId;
+        }
+        return plain.contains("::") ? "" : plain;
+    }
+
+    /** Episode title and source name, as the app's history shows them. */
+    private String[] historyEpisodeMetadata(MediaItem item, String episodeId) {
+        LibraryEntry container = librarySnapshot.get().entriesByMediaId.get("episode::" + episodeId);
+        if (container != null) {
+            CharSequence title = container.item.mediaMetadata.title;
+            CharSequence artist = container.item.mediaMetadata.artist;
+            return new String[] {
+                title == null ? "" : title.toString().replace(" · ✓ Lu", ""),
+                artist == null ? "" : artist.toString().replace("✓ Lu · ", ""),
+            };
+        }
+        return new String[] {
+            String.valueOf(item.mediaMetadata.title == null ? "" : item.mediaMetadata.title),
+            String.valueOf(item.mediaMetadata.artist == null ? "" : item.mediaMetadata.artist),
+        };
+    }
+
+    static JSONArray readNativeHistory(Context context) {
+        synchronized (NATIVE_HISTORY_LOCK) {
+            try {
+                return new JSONArray(context
+                    .getSharedPreferences(NATIVE_HISTORY_PREFS, Context.MODE_PRIVATE)
+                    .getString("items", "[]"));
+            } catch (Exception error) {
+                return new JSONArray();
+            }
+        }
+    }
+
+    /** Removes only the entries the app merged (revision <= acknowledged). */
+    static int acknowledgeNativeHistory(Context context, long upToRevision) {
+        synchronized (NATIVE_HISTORY_LOCK) {
+            try {
+                SharedPreferences prefs =
+                    context.getSharedPreferences(NATIVE_HISTORY_PREFS, Context.MODE_PRIVATE);
+                JSONArray all = new JSONArray(prefs.getString("items", "[]"));
+                JSONArray kept = new JSONArray();
+                for (int index = 0; index < all.length(); index++) {
+                    JSONObject entry = all.optJSONObject(index);
+                    if (entry != null && entry.optLong("revision", 0) > upToRevision) kept.put(entry);
+                }
+                int removed = all.length() - kept.length();
+                if (removed > 0) prefs.edit().putString("items", kept.toString()).apply();
+                return removed;
+            } catch (Exception error) {
+                return 0;
+            }
         }
     }
 
@@ -773,7 +982,9 @@ public class PodmixPlaybackService extends MediaLibraryService {
                 nowFavorite = true;
             }
             saveFavoriteIds(ids);
-            updateFavoriteLayout(nowFavorite ? favoriteId : null);
+            // Keep the heart visible after removing a favorite, so it can be
+            // added again from Android Auto (it used to disappear).
+            updateFavoriteLayout(favoriteId);
             // Android Auto caches browse results aggressively. Notify both the
             // dedicated Favorites node and the root when a car-side action
             // changes the collection.
@@ -2385,6 +2596,7 @@ public class PodmixPlaybackService extends MediaLibraryService {
         }
         if (player != null) {
             saveNativeResume();
+            if (player.isPlaying()) recordNativeHistory(false);
             player.release();
             player = null;
         }

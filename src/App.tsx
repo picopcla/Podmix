@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import type { CSSProperties, ChangeEvent } from 'react'
 import { App as CapacitorApp } from '@capacitor/app'
 import { Capacitor } from '@capacitor/core'
@@ -21,6 +22,7 @@ import { mergeCatalogSource, mergeEpisode, newEpisodesFromFeed } from './catalog
 import { protectedEpisodeIds, retainSourceEpisodes, retainReferencedFeedEpisodes } from './catalogRetention'
 import { loadCompletedEpisodeIds, loadListeningSessions, loadPlaybackHistory, saveListeningSessions, savePlaybackHistory, searchListeningSessions, updateListeningSessions } from './history'
 import type { ListeningSession, PlaybackHistoryItem } from './history'
+import { mergeNativeHistory } from './nativeHistory'
 import { loadCompletedEpisodesPersistence, saveCompletedEpisodesPersistence } from './completedEpisodeStorage'
 import { decodeCredit, decodeCredits } from './credits'
 import podmixInfinityLogo from './assets/podmix-logo-radio-c.png'
@@ -1765,6 +1767,62 @@ function App() {
     void scheduleNextTimestamping([source, ...catalogRef.current.filter((item) => item.id !== source.id)])
   }, [selectedSourceId, settings.automaticAnalysis])
   useEffect(() => { saveStateItem('podmix-track-favorites-v1', JSON.stringify(favoriteTrackIds)) }, [favoriteTrackIds])
+  const restoreNativeFavoritesRef = useRef<(() => Promise<void>) | undefined>(undefined)
+  const nativeHistorySyncRef = useRef<Promise<void>>(Promise.resolve())
+  const syncNativeHistory = () => {
+    if (!podmixPlayer.isNative) return nativeHistorySyncRef.current
+    // Sérialisé : deux relectures simultanées ne fusionnent pas deux fois.
+    nativeHistorySyncRef.current = nativeHistorySyncRef.current.then(async () => {
+      try {
+        const journal = await podmixPlayer.getNativeHistory()
+        if (!journal.items.length) return
+        // flushSync : la fusion et sa sauvegarde sont faites avant
+        // l'acquittement, même si React différait la mise à jour d'état.
+        flushSync(() => setListeningSessions((sessions) => {
+          const merged = mergeNativeHistory(sessions, journal.items, (episodeId) => {
+            for (const source of catalogRef.current) {
+              const episode = source.episodes.find((candidate) => candidate.id === episodeId)
+              if (!episode) continue
+              const duration = parseDuration(episode.duration ?? '')
+              return {
+                title: episode.title,
+                artist: source.title,
+                url: episode.audioUrl || '',
+                ...(duration > 0 ? { duration } : {}),
+              }
+            }
+            return undefined
+          })
+          if (merged !== sessions) saveListeningSessions(merged)
+          return merged
+        }))
+        // Acquittement seulement après la fusion ; seules les entrées lues
+        // (révision <= maxRevision) sont retirées, une écoute mise à jour
+        // entre-temps reste pour la fusion suivante.
+        await podmixPlayer.ackNativeHistory(journal.maxRevision)
+      } catch (error) {
+        console.error('Lecture de l’historique Android Auto impossible', error)
+      }
+    })
+    return nativeHistorySyncRef.current
+  }
+  const syncNativeHistoryRef = useRef(syncNativeHistory)
+  syncNativeHistoryRef.current = syncNativeHistory
+  useEffect(() => {
+    if (!podmixPlayer.isNative) return
+    void syncNativeHistoryRef.current()
+    const listener = CapacitorApp.addListener('appStateChange', ({ isActive }) => {
+      if (isActive) void syncNativeHistoryRef.current()
+    })
+    return () => {
+      void listener.then((handle) => handle.remove()).catch(() => undefined)
+    }
+  }, [])
+  useEffect(() => {
+    if (!podmixPlayer.isNative) return
+    if (activeView === 'history') void syncNativeHistoryRef.current()
+    if (activeView === 'favorites') void restoreNativeFavoritesRef.current?.()
+  }, [activeView])
   useEffect(() => {
     if (!podmixPlayer.isNative) return
     let active = true
@@ -1777,10 +1835,17 @@ function App() {
           setFavoriteTrackIds((current) => sameIdList(current, native.ids) ? current : native.ids)
         }
         if (active) setNativeFavoritesRestored(true)
-      } finally {
+        // La relecture native a réussi : l'app peut renvoyer ses favoris.
         if (active) setNativeFavoritesReady(true)
+      } catch (error) {
+        // Échec de lecture : ne pas autoriser l'app à réécrire ses favoris
+        // locaux, sinon un favori ajouté dans la voiture serait écrasé.
+        // La prochaine relecture (retour au premier plan, onglet Favoris) réessaie.
+        console.error('Lecture des favoris Android Auto impossible', error)
+        if (active) setNativeFavoritesReady(false)
       }
     }
+    restoreNativeFavoritesRef.current = restoreNativeFavorites
     void restoreNativeFavorites()
     const listener = CapacitorApp.addListener('appStateChange', ({ isActive }) => {
       if (isActive) {
@@ -5126,6 +5191,13 @@ function App() {
   }
 
   function clearListeningHistory() {
+    // Le journal natif pas encore fusionné ne doit pas faire revenir
+    // l'historique effacé.
+    if (podmixPlayer.isNative) {
+      void podmixPlayer.getNativeHistory()
+        .then((journal) => journal.maxRevision > 0 ? podmixPlayer.ackNativeHistory(journal.maxRevision) : undefined)
+        .catch(() => undefined)
+    }
     setListeningSessions([])
     saveListeningSessions([])
     historyRef.current = []

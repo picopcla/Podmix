@@ -150,9 +150,9 @@ describe('createDownloadRefresher', () => {
 })
 
 describe('sameIdList', () => {
-  it('des favoris identiques, ordre compris, sont reconnus', () => {
+  it('des favoris identiques sont reconnus, quel que soit l’ordre', () => {
     expect(sameIdList(['a', 'b'], ['a', 'b'])).toBe(true)
-    expect(sameIdList(['a', 'b'], ['b', 'a'])).toBe(false)
+    expect(sameIdList(['a', 'b'], ['b', 'a'])).toBe(true)
     expect(sameIdList(['a'], ['a', 'b'])).toBe(false)
   })
 })

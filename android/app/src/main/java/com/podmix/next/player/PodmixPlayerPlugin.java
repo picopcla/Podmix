@@ -1147,6 +1147,55 @@ public class PodmixPlayerPlugin extends Plugin implements Player.Listener {
         call.resolve(result);
     }
 
+    /** Listening sessions journaled by the playback service (Android Auto, background). */
+    @PluginMethod
+    public void getNativeHistory(PluginCall call) {
+        JSArray items = new JSArray();
+        long maxRevision = 0;
+        JSONArray stored = PodmixPlaybackService.readNativeHistory(getContext());
+        for (int index = 0; index < stored.length(); index++) {
+            JSONObject entry = stored.optJSONObject(index);
+            if (entry == null) continue;
+            JSObject item = new JSObject();
+            item.put("key", entry.optString("key", ""));
+            item.put("episodeId", entry.optString("episodeId", ""));
+            item.put("title", entry.optString("title", ""));
+            item.put("artist", entry.optString("artist", ""));
+            item.put("url", entry.optString("url", ""));
+            item.put("positionMs", entry.optLong("positionMs", 0));
+            item.put("durationMs", entry.optLong("durationMs", 0));
+            item.put("startedAt", entry.optLong("startedAt", 0));
+            item.put("updatedAt", entry.optLong("updatedAt", 0));
+            item.put("completed", entry.optBoolean("completed", false));
+            long revision = entry.optLong("revision", 0);
+            item.put("revision", revision);
+            maxRevision = Math.max(maxRevision, revision);
+            items.put(item);
+        }
+        JSObject result = new JSObject();
+        result.put("items", items);
+        result.put("maxRevision", maxRevision);
+        call.resolve(result);
+    }
+
+    /**
+     * Drops the journaled sessions the app has merged and saved. Only entries
+     * up to {@code maxRevision} are removed, so a session updated meanwhile
+     * (higher revision) stays for the next merge.
+     */
+    @PluginMethod
+    public void ackNativeHistory(PluginCall call) {
+        double maxRevision = call.getDouble("maxRevision", -1.0);
+        if (maxRevision < 0) {
+            call.reject("maxRevision est obligatoire");
+            return;
+        }
+        JSObject result = new JSObject();
+        result.put("removed", PodmixPlaybackService.acknowledgeNativeHistory(
+            getContext(), (long) maxRevision));
+        call.resolve(result);
+    }
+
     @PluginMethod
     public void getCompletedEpisodeIds(PluginCall call) {
         SharedPreferences preferences = getContext()

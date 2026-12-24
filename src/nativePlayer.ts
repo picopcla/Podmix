@@ -8,6 +8,20 @@ import { awaitCastState } from './castState'
 import { decodeTextEntities } from './text'
 import { getApiToken } from './apiToken'
 
+export type NativeHistoryEntry = {
+  key: string
+  episodeId: string
+  title: string
+  artist: string
+  url: string
+  positionMs: number
+  durationMs: number
+  startedAt: number
+  updatedAt: number
+  completed?: boolean
+  revision: number
+}
+
 export type NativeResumeRecord = { episodeId: string; positionMs: number; durationMs?: number; at: number; completed?: boolean }
 
 export type PlayerState = {
@@ -166,6 +180,8 @@ type PodmixPlayerPlugin = {
   syncResume(options: { items: Array<{ id: string; episodeId: string; title: string; artist: string; url: string; artworkUrl: string; positionSeconds: number; durationSeconds: number; updatedAtMs: number; completed?: boolean }>; completedEpisodeIds?: string[] }): Promise<{ count: number }>
   getPlaybackResume(): Promise<{ items: NativeResumeRecord[] }>
   getCompletedEpisodeIds(): Promise<{ ids: string[] }>
+  getNativeHistory(): Promise<{ items: NativeHistoryEntry[]; maxRevision: number }>
+  ackNativeHistory(options: { maxRevision: number }): Promise<{ removed: number }>
   getFavorites(): Promise<{ ids: string[]; initialized: boolean }>
   syncSubscriptions(options: { items: Array<{ id: string; title: string; feedUrl: string }> }): Promise<{ count: number }>
   getStorage(): Promise<{ downloadedBytes: number; availableBytes: number; totalBytes: number }>
@@ -456,6 +472,14 @@ export const podmixPlayer = {
   async getPlaybackResume() {
     if (!Capacitor.isNativePlatform()) return [] as NativeResumeRecord[]
     return (await NativePlayer.getPlaybackResume()).items
+  },
+  async getNativeHistory() {
+    if (!Capacitor.isNativePlatform()) return { items: [] as NativeHistoryEntry[], maxRevision: 0 }
+    return NativePlayer.getNativeHistory()
+  },
+  async ackNativeHistory(maxRevision: number) {
+    if (!Capacitor.isNativePlatform()) return { removed: 0 }
+    return NativePlayer.ackNativeHistory({ maxRevision })
   },
   async getCompletedEpisodeIds() {
     if (!Capacitor.isNativePlatform()) return [] as string[]
